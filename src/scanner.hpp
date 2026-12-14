@@ -11,6 +11,10 @@ struct SessionInfo {
     string hashedTalkUserId;
 };
 
+// Cheap pre-filter for 32-byte key candidates: at most 2 zero bytes and at least
+// 24 distinct byte values, which random keys pass and pointers/text/counters fail.
+bool high_entropy32(const uint8_t* key32);
+
 // Scans process `pid`: for every private, committed, readable region, finds the
 // 0x88 anchor records and verifies the following 32 bytes as a DEK via `oracle`.
 // Calls `onHit` for each verified DEK. Returns number of DEKs found (deduped by rel).

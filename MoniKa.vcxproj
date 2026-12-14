@@ -50,6 +50,7 @@
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\app.cpp" />
+    <ClCompile Include="src\profile.cpp" />
     <ClCompile Include="src\oracle.cpp" />
     <ClCompile Include="src\scanner.cpp" />
     <ClCompile Include="src\dek_cache.cpp" />
@@ -60,6 +61,7 @@
   <ItemGroup>
     <ClInclude Include="src\common.hpp" />
     <ClInclude Include="src\app.hpp" />
+    <ClInclude Include="src\profile.hpp" />
     <ClInclude Include="src\oracle.hpp" />
     <ClInclude Include="src\scanner.hpp" />
     <ClInclude Include="src\dek_cache.hpp" />
