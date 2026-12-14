@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import re
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -52,7 +53,7 @@ def google_env(tmp_path, monkeypatch):
     return signed_in, seen, tmp_path / "oauth.json"
 
 
-async def _sign_in(http: httpx2.AsyncClient) -> tuple[str, dict]:
+async def _sign_in(http: httpx2.AsyncClient, decision: str = "approve") -> tuple[str, dict]:
     reg = await http.post(
         "/register",
         json={"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "none", "client_name": "test"},
@@ -81,7 +82,17 @@ async def _sign_in(http: httpx2.AsyncClient) -> tuple[str, dict]:
     assert google_query["code_challenge_method"] == ["S256"]
 
     back = await http.get("/oauth/google/callback", params={"state": google_query["state"][0], "code": "g-code"})
-    assert back.status_code == 302
+    if back.status_code == 200:
+        # Signed in and allowed: the user must approve this specific client before a code is issued.
+        assert client_id in back.text and REDIRECT in back.text
+        assert back.headers["x-frame-options"] == "DENY"
+        consent_id = re.search(r'name="consent" value="([^"]+)"', back.text).group(1)
+        back = await http.post("/oauth/consent", data={"consent": consent_id, "decision": decision})
+        assert back.status_code == 303
+        replay = await http.post("/oauth/consent", data={"consent": consent_id, "decision": "approve"})
+        assert replay.status_code == 400
+    else:
+        assert back.status_code == 302
     client_back = parse_qs(urlsplit(back.headers["location"]).query)
     return client_id, {"verifier": verifier, "query": client_back}
 
@@ -191,6 +202,75 @@ async def test_disallowed_google_account_is_denied(google_env):
         _, result = await _sign_in(http)
     assert result["query"]["error"] == ["access_denied"]
     assert "code" not in result["query"]
+
+
+@pytest.mark.anyio
+async def test_denied_consent_issues_no_code(google_env):
+    app = router_module.make_router([]).streamable_http_app()
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="https://router.example.ts.net") as http:
+        _, result = await _sign_in(http, decision="deny")
+    assert result["query"]["error"] == ["access_denied"]
+    assert "code" not in result["query"]
+
+
+@pytest.mark.anyio
+async def test_consent_page_escapes_client_name(google_env):
+    app = router_module.make_router([]).streamable_http_app()
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="https://router.example.ts.net") as http:
+        reg = await http.post(
+            "/register",
+            json={"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "none", "client_name": "<b>x</b>"},
+        )
+        _, challenge = _pkce()
+        auth = await http.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": reg.json()["client_id"],
+                "redirect_uri": REDIRECT,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            },
+        )
+        state = parse_qs(urlsplit(auth.headers["location"]).query)["state"][0]
+        page = await http.get("/oauth/google/callback", params={"state": state, "code": "g-code"})
+    assert "&lt;b&gt;x&lt;/b&gt;" in page.text and "<b>x</b>" not in page.text
+    assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+
+
+@pytest.mark.anyio
+async def test_forged_consent_is_rejected(google_env):
+    app = router_module.make_router([]).streamable_http_app()
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="https://router.example.ts.net") as http:
+        response = await http.post("/oauth/consent", data={"consent": "forged", "decision": "approve"})
+    assert response.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_removed_account_loses_stored_tokens(tmp_path):
+    def provider(emails: set[str]) -> GoogleOAuthProvider:
+        return GoogleOAuthProvider(
+            base_url="https://router.example.ts.net",
+            resource_url=PUBLIC,
+            google_client_id="gid",
+            allowed_emails=emails,
+            exchange=None,
+            state_path=tmp_path / "oauth.json",
+        )
+
+    first = provider({"owner@example.com", "gone@example.com"})
+    kept = first._issue("c", ["monika:read"], PUBLIC, "owner@example.com")
+    dropped = first._issue("c", ["monika:read"], PUBLIC, "gone@example.com")
+
+    restarted = provider({"owner@example.com"})
+    client = type("C", (), {"client_id": "c"})()
+    assert await restarted.load_access_token(kept.access_token) is not None
+    assert await restarted.load_refresh_token(client, kept.refresh_token) is not None
+    assert await restarted.load_access_token(dropped.access_token) is None
+    assert await restarted.load_refresh_token(client, dropped.refresh_token) is None
 
 
 @pytest.mark.anyio

@@ -57,9 +57,10 @@ Set `MONIKA_ROUTER_AUTH=google` to make the router its own OAuth 2.1
 authorization server that delegates sign-in to Google. MCP clients register
 dynamically (no per-client setup) and run the usual authorization-code + PKCE
 flow; the router sends the browser to Google, accepts only verified e-mails in
-`MONIKA_ALLOWED_EMAILS`, and then issues its own short-lived `monika:read`
-access tokens (1 h) and rotating refresh tokens (30 d). Google tokens stay on
-the router; instances keep their own bearer tokens, so no user token is ever
+`MONIKA_ALLOWED_EMAILS`, asks the user to approve the requesting client and its
+redirect URI, and then issues its own short-lived `monika:read` access tokens
+(1 h) and rotating refresh tokens (30 d). Google tokens stay on the router;
+instances keep their own bearer tokens, so no user token is ever
 passed through.
 
 1. In Google Cloud Console, create an OAuth client of type **Web application**
@@ -82,7 +83,9 @@ tailscale serve --bg --https=443 http://127.0.0.1:8770
 
 Registered clients and token digests (never raw tokens) are kept in
 `MONIKA_ROUTER_STATE` (default `~/.local/state/monika-router/oauth.json`,
-mode 0600) so a restart does not force a new sign-in.
+mode 0600) so a restart does not force a new sign-in. Removing an e-mail from
+`MONIKA_ALLOWED_EMAILS` and restarting the router revokes that account's stored
+tokens.
 
 When a service binds to loopback behind a TLS proxy, its public URL
 (`MONIKA_ROUTER_PUBLIC_URL` or `MONIKA_MCP_PUBLIC_URL`) is added to the

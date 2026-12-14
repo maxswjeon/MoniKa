@@ -35,6 +35,7 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 SCOPE = "monika:read"
 CALLBACK_PATH = "/oauth/google/callback"
+CONSENT_PATH = "/oauth/consent"
 GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_ISSUERS = {"https://accounts.google.com", "accounts.google.com"}
@@ -116,6 +117,17 @@ class _Pending:
     params: AuthorizationParams
     google_verifier: str
     expires_at: float
+    email: str | None = None
+
+
+@dataclass
+class Consent:
+    """A signed-in user still has to approve this MCP client before it gets a code."""
+
+    id: str
+    client_name: str
+    client_id: str
+    redirect_uri: str
 
 
 class GoogleOAuthProvider:
@@ -143,6 +155,7 @@ class GoogleOAuthProvider:
         self._access: dict[str, dict] = {}  # sha256(token) -> AccessToken fields
         self._refresh: dict[str, dict] = {}  # sha256(token) -> RefreshToken fields
         self._pending: dict[str, _Pending] = {}
+        self._consents: dict[str, _Pending] = {}  # consent id -> signed-in, not yet approved
         self._codes: dict[str, AuthorizationCode] = {}
         self._load()
 
@@ -176,9 +189,16 @@ class GoogleOAuthProvider:
     def _prune(self) -> None:
         now = time.time()
         for store in (self._access, self._refresh):
-            for key in [k for k, v in store.items() if v.get("expires_at") and v["expires_at"] <= now]:
+            # Also drop grants for accounts removed from the allowlist since they were issued.
+            for key in [
+                k
+                for k, v in store.items()
+                if (v.get("expires_at") and v["expires_at"] <= now)
+                or str(v.get("subject") or "").casefold() not in self.allowed_emails
+            ]:
                 del store[key]
         self._pending = {k: v for k, v in self._pending.items() if v.expires_at > now}
+        self._consents = {k: v for k, v in self._consents.items() if v.expires_at > now}
         self._codes = {k: v for k, v in self._codes.items() if v.expires_at > now}
 
     # -- client registration -----------------------------------------------------------------
@@ -214,8 +234,12 @@ class GoogleOAuthProvider:
         }
         return f"{GOOGLE_AUTHORIZE_URL}?{urlencode(query)}"
 
-    async def complete_google_login(self, state: str, code: str | None, error: str | None) -> str:
-        """Finish the Google leg and return the URL to send the browser back to the MCP client."""
+    async def complete_google_login(self, state: str, code: str | None, error: str | None) -> str | Consent:
+        """Finish the Google leg: an error URL for the MCP client, or a consent the user must approve.
+
+        Google's account picker names the router, not the dynamically registered client, so
+        the user approves that client and its redirect URI before any code is issued.
+        """
         self._prune()
         pending = self._pending.pop(state, None)
         if pending is None:
@@ -233,6 +257,23 @@ class GoogleOAuthProvider:
                 error_description="this Google account is not allowed",
                 state=params.state,
             )
+        consent_id = secrets.token_urlsafe(32)
+        pending.email, pending.expires_at = email, time.time() + PENDING_TTL
+        self._consents[consent_id] = pending
+        client = self._clients.get(pending.client_id, {})
+        return Consent(consent_id, str(client.get("client_name") or ""), pending.client_id, client_redirect)
+
+    async def finish_consent(self, consent_id: str, approved: bool) -> str:
+        """Return the URL to send the browser back to the MCP client, with a code only if approved."""
+        self._prune()
+        pending = self._consents.pop(consent_id, None)
+        if pending is None or pending.email is None:
+            raise ValueError("unknown or expired consent")
+        params = pending.params
+        client_redirect = str(params.redirect_uri)
+        if not approved:
+            return construct_redirect_uri(client_redirect, error="access_denied", state=params.state)
+        email = pending.email
         our_code = secrets.token_urlsafe(32)
         self._codes[our_code] = AuthorizationCode(
             code=our_code,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -14,13 +15,13 @@ from mcp.server.auth import routes as auth_routes
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
-from starlette.responses import PlainTextResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
 from mcp import Client
 
 from .auth import EnvironmentTokenVerifier
 from .config import Instance, instance_config
-from .google_oauth import CALLBACK_PATH, SCOPE, GoogleOAuthProvider, google_exchange
+from .google_oauth import CALLBACK_PATH, CONSENT_PATH, SCOPE, Consent, GoogleOAuthProvider, google_exchange
 from .network import resolve_bind_host, serve
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,32 @@ def google_provider(origin: str, public_url: str) -> GoogleOAuthProvider:
     )
 
 
+_NO_FRAMING = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "Cache-Control": "no-store",
+}
+
+
+def _consent_page(consent: Consent) -> HTMLResponse:
+    name = html.escape(consent.client_name or "An unnamed application")
+    body = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Allow access to MoniKa?</title></head>
+<body>
+<h1>Allow access to MoniKa?</h1>
+<p><strong>{name}</strong> wants to read your KakaoTalk chats through MoniKa.</p>
+<p>Client ID: <code>{html.escape(consent.client_id)}</code><br>
+It will receive access at: <code>{html.escape(consent.redirect_uri)}</code></p>
+<p>Only approve if you started this sign-in yourself from that application.</p>
+<form method="post" action="{CONSENT_PATH}">
+<input type="hidden" name="consent" value="{html.escape(consent.id)}">
+<button type="submit" name="decision" value="approve">Approve</button>
+<button type="submit" name="decision" value="deny">Deny</button>
+</form>
+</body></html>"""
+    return HTMLResponse(body, headers=_NO_FRAMING)
+
+
 def make_router(instances: list[Instance]) -> MCPServer:
     public_url = os.environ.get("MONIKA_ROUTER_PUBLIC_URL", "http://127.0.0.1:8770/mcp")
     mode = os.environ.get("MONIKA_ROUTER_AUTH", "tokens")
@@ -111,13 +138,24 @@ def make_router(instances: list[Instance]) -> MCPServer:
         async def google_callback(request: Request) -> Response:
             query = request.query_params
             try:
-                url = await provider.complete_google_login(
+                result = await provider.complete_google_login(
                     query.get("state", ""), query.get("code"), query.get("error")
                 )
             except ValueError as exc:
                 logger.warning("Google sign-in failed: %s", exc)
                 return PlainTextResponse(f"Sign-in failed: {exc}", status_code=400)
-            return RedirectResponse(url, status_code=302)
+            if isinstance(result, Consent):
+                return _consent_page(result)
+            return RedirectResponse(result, status_code=302)
+
+        @router.custom_route(CONSENT_PATH, methods=["POST"])
+        async def consent(request: Request) -> Response:
+            form = await request.form()
+            try:
+                url = await provider.finish_consent(str(form.get("consent", "")), form.get("decision") == "approve")
+            except ValueError as exc:
+                return PlainTextResponse(f"Sign-in failed: {exc}", status_code=400)
+            return RedirectResponse(url, status_code=303)
 
     elif mode == "tokens":
         issuer = os.environ.get("MONIKA_MCP_ISSUER_URL")
