@@ -97,3 +97,30 @@ def test_reads_and_checks_encrypted_message_rows(tmp_path):
     assert store.messages_after("chat_data\\chatLogs_2.edb", 100)[0]["message"] == "new"
     assert store.messages_after("chat_data\\chatLogs_2.edb", 100)[0]["attachment"] == {"encoding": "hex", "data": "62"}
     assert store.has_new_messages("chat_data\\chatLogs_2.edb", 100) == {"has_new": True, "count": 1, "latest_time": 200}
+
+
+def test_reads_kakaotalk_qt_client_layout(tmp_path):
+    """KakaoTalkUI 26.x stores rows in chatLogs(logId, sendAt, ...)."""
+    from sqlcipher3 import dbapi2 as sqlcipher
+
+    user = tmp_path / "user"
+    room = user / "chat_data" / "chatLogs_3.edb"
+    room.parent.mkdir(parents=True)
+    key = "34" * 32
+    encrypted = sqlcipher.connect(room)
+    encrypted.execute(f"PRAGMA key=\"x'{key}'\"")
+    encrypted.execute("CREATE TABLE chatLogs(logId INTEGER, authorId INTEGER, sendAt INTEGER, message TEXT)")
+    encrypted.execute("CREATE TABLE chatLogMeta(logId INTEGER, content TEXT)")
+    encrypted.executemany(
+        "INSERT INTO chatLogs VALUES(?,?,?,?)", [(2, 1, 300, "b"), (1, 1, 300, "a"), (3, 1, 100, "old")]
+    )
+    encrypted.commit()
+    encrypted.close()
+
+    db = cache(tmp_path / "cache.db")
+    db.execute("INSERT INTO dek VALUES(?,?)", ("chat_data\\chatLogs_3.edb", key))
+    db.commit()
+    db.close()
+    store = MonikaStore(tmp_path / "cache.db", user)
+    assert [r["message"] for r in store.messages_after("chat_data\\chatLogs_3.edb", 100)] == ["a", "b"]
+    assert store.has_new_messages("chat_data\\chatLogs_3.edb", 100) == {"has_new": True, "count": 2, "latest_time": 300}

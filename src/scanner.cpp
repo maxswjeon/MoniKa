@@ -4,6 +4,9 @@
 #include <array>
 #include <algorithm>
 #include <cctype>
+#include <atomic>
+#include <mutex>
+#include <thread>
 namespace kw {
 
 struct SecureKey32 {
@@ -117,6 +120,99 @@ int Scanner::scan_process(DWORD pid, Oracle& oracle, const HitFn& onHit) {
     CloseHandle(hp);
     LOGI("scan pid=%lu: %d DEKs, %zu candidates over %.0f MB in %lu ms", pid, found, cands, scanned / 1e6,
          GetTickCount() - t0);
+    return found;
+}
+
+static bool high_entropy32(const uint8_t* k) {
+    uint8_t seen[256] = {0};
+    int zeros = 0, distinct = 0;
+    for (int j = 0; j < (int)DEK_LEN; ++j) {
+        zeros += (k[j] == 0);
+        if (!seen[k[j]]++)
+            ++distinct;
+    }
+    // 32 uniformly random bytes almost always have >=24 distinct values;
+    // pointers, text and counters do not.
+    return zeros <= 2 && distinct >= 24;
+}
+
+int Scanner::scan_process_entropy(DWORD pid, const vector<std::pair<wstring, string>>& files, const HitFn& onHit) {
+    if (files.empty())
+        return 0;
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) {
+        LOGE("OpenProcess(%lu) failed: %lu", pid, GetLastError());
+        return 0;
+    }
+    struct Region {
+        uintptr_t base;
+        size_t size;
+    };
+    vector<Region> regions;
+    MEMORY_BASIC_INFORMATION mbi;
+    uintptr_t addr = 0;
+    while (addr < (uintptr_t)0x7FFFFFFF0000ULL && VirtualQueryEx(hp, (LPCVOID)addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        if (region_interesting(mbi) && mbi.RegionSize >= DEK_LEN)
+            regions.push_back({(uintptr_t)mbi.BaseAddress, mbi.RegionSize});
+        uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= addr)
+            break;
+        addr = next;
+    }
+
+    std::atomic<size_t> nextRegion{0}, tested{0}, scanned{0};
+    std::mutex hitMu;
+    std::set<string> seen;
+    int found = 0;
+    DWORD t0 = GetTickCount();
+    auto worker = [&] {
+        Oracle oracle;
+        if (!oracle.init())
+            return;
+        for (const auto& f : files)
+            oracle.add_edb(f.first, f.second);
+        const size_t CHUNK = 4 * 1024 * 1024;
+        vector<uint8_t> buf;
+        for (size_t i; (i = nextRegion++) < regions.size();) {
+            const Region r = regions[i];
+            for (size_t pos = 0; pos < r.size; pos += CHUNK) {
+                // overlap by DEK_LEN-8 so 8-aligned windows straddling chunks are seen once
+                size_t readPos = pos ? pos - (DEK_LEN - 8) : 0;
+                size_t want = std::min(CHUNK + (pos ? DEK_LEN - 8 : 0), r.size - readPos);
+                buf.resize(want);
+                SIZE_T got = 0;
+                ReadProcessMemory(hp, (LPCVOID)(r.base + readPos), buf.data(), want, &got);
+                scanned += got;
+                for (size_t off = 0; off + DEK_LEN <= got; off += 8) {
+                    if (pos && readPos + off < pos)
+                        continue;
+                    const uint8_t* k = &buf[off];
+                    if (!high_entropy32(k))
+                        continue;
+                    ++tested;
+                    auto hit = oracle.test_key(k);
+                    if (!hit)
+                        continue;
+                    std::lock_guard<std::mutex> lk(hitMu);
+                    if (seen.insert(hit->rel).second) {
+                        ++found;
+                        onHit(*hit, r.base + readPos + off);
+                    }
+                    SecureZeroMemory(hit->key, sizeof(hit->key));
+                }
+                SecureZeroMemory(buf.data(), buf.size());
+            }
+        }
+    };
+    unsigned nt = std::min(8u, std::max(2u, std::thread::hardware_concurrency()));
+    vector<std::thread> threads;
+    for (unsigned i = 0; i < nt; ++i)
+        threads.emplace_back(worker);
+    for (auto& t : threads)
+        t.join();
+    CloseHandle(hp);
+    LOGI("entropy scan pid=%lu: %d DEKs, %zu windows tested against %zu open DBs over %.0f MB in %lu ms", pid, found,
+         tested.load(), files.size(), scanned.load() / 1e6, GetTickCount() - t0);
     return found;
 }
 

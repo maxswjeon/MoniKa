@@ -12,48 +12,58 @@ static string profile_id_from_dir(const wstring& userDir) {
     return wide_to_utf8(userDir.substr(slash == wstring::npos ? 0 : slash + 1));
 }
 
-// Find %LOCALAPPDATA%\Kakao\KakaoTalk\users\<40hex> that contains keystore.bin
+// Find %LOCALAPPDATA%\Kakao\{Talk,KakaoTalk}\users\<40hex> with the most recently
+// written chat_data (Qt client 26.x moved data to Kakao\Talk and has no keystore.bin).
+static bool write_time(const wstring& path, ULONGLONG& out) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
+        return false;
+    ULARGE_INTEGER t;
+    t.LowPart = data.ftLastWriteTime.dwLowDateTime;
+    t.HighPart = data.ftLastWriteTime.dwHighDateTime;
+    out = t.QuadPart;
+    return true;
+}
+
 static wstring discover_user_dir() {
     wstring base = env_var(L"LOCALAPPDATA");
     if (base.empty())
         return L"";
-    wstring users = base + L"\\Kakao\\KakaoTalk\\users";
-    if (!dir_exists(users))
-        return L"";
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((users + L"\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE)
-        return L"";
     wstring best;
     ULONGLONG bestWrite = 0;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+    for (const wchar_t* root : {L"\\Kakao\\Talk\\users", L"\\Kakao\\KakaoTalk\\users"}) {
+        wstring users = base + root;
+        if (!dir_exists(users))
             continue;
-        wstring name = fd.cFileName;
-        if (name.size() != 40)
-            continue; // 40-hex user hash
-        bool hex = true;
-        for (wchar_t c : name)
-            if (!iswxdigit(c)) {
-                hex = false;
-                break;
-            }
-        if (!hex)
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((users + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE)
             continue;
-        wstring cand = users + L"\\" + name;
-        WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (dir_exists(cand) &&
-            GetFileAttributesExW((cand + L"\\keystore.bin").c_str(), GetFileExInfoStandard, &data)) {
-            ULARGE_INTEGER t;
-            t.LowPart = data.ftLastWriteTime.dwLowDateTime;
-            t.HighPart = data.ftLastWriteTime.dwHighDateTime;
-            if (best.empty() || t.QuadPart > bestWrite) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                continue;
+            wstring name = fd.cFileName;
+            if (name.size() != 40)
+                continue; // 40-hex user hash
+            bool hex = true;
+            for (wchar_t c : name)
+                if (!iswxdigit(c)) {
+                    hex = false;
+                    break;
+                }
+            if (!hex)
+                continue;
+            wstring cand = users + L"\\" + name;
+            ULONGLONG t = 0;
+            if (!write_time(cand + L"\\chat_data", t) && !write_time(cand + L"\\keystore.bin", t))
+                continue;
+            if (best.empty() || t > bestWrite) {
                 best = cand;
-                bestWrite = t.QuadPart;
+                bestWrite = t;
             }
-        }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
     return best;
 }
 
@@ -241,6 +251,30 @@ void App::scan_pid(DWORD pid) {
             LOGI("  armed DEK: %s (reserved=%d) @0x%llx", hit.rel.c_str(), hit.reserved, (unsigned long long)va);
         }
     });
+    // Fallback for clients without the legacy 0x88 codec anchor: test only DBs
+    // that are open right now (they have a -wal) and still lack a DEK.
+    vector<std::pair<wstring, string>> open;
+    wstring chatDir = userDir_ + L"\\chat_data";
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW((chatDir + L"\\*.edb-wal").c_str(), &fd);
+    if (fh != INVALID_HANDLE_VALUE) {
+        do {
+            wstring wal = fd.cFileName;
+            wstring edb = wal.substr(0, wal.size() - 4);
+            string rel = "chat_data\\" + wide_to_utf8(edb);
+            if (!cache_.has_dek(rel))
+                open.emplace_back(chatDir + L"\\" + edb, rel);
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    resident += Scanner::scan_process_entropy(pid, open, [&](const DekHit& hit, uintptr_t va) {
+        bool isNew = cache_.put_dek(hit);
+        if (isNew) {
+            ++newly;
+            LOGI("  armed DEK (entropy): %s (reserved=%d) @0x%llx", hit.rel.c_str(), hit.reserved,
+                 (unsigned long long)va);
+        }
+    });
     SessionInfo session = Scanner::inspect_session(pid);
     if (session.state == "signed_in_candidate" && resident > 0)
         session.state = "signed_in";
@@ -307,7 +341,7 @@ DWORD App::find_kakaotalk_pid() {
     DWORD pid = 0;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (to_lower(pe.szExeFile) == KAKAO_IMAGE) {
+            if (is_kakao_image(pe.szExeFile)) {
                 pid = pe.th32ProcessID;
                 break;
             }
@@ -361,8 +395,10 @@ void App::on_file_event(const wstring& fullPath, bool added) {
         if (oracle_.add_edb(edbFull, rel) && oracle_.file_count() > oldFileCount)
             requeue_tried_candidates_();
         DWORD pid = find_kakaotalk_pid();
-        if (pid)
+        if (pid) {
             request_storm_tick(pid);
+            request_scan(pid, 3000); // coalesced; covers anchor-less clients
+        }
     }
 }
 

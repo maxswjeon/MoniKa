@@ -136,7 +136,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // 1) ETW trigger: catch KakaoTalk starting AFTER us. We started before it, so
     // run the storm-capture burst to snapshot DEKs during its startup open-storm.
     bool etwOk = g_etw.start([](DWORD pid, const wstring& image) {
-        if (iends_with(image, KAKAO_IMAGE)) {
+        if (is_kakao_image(image)) {
             LOGI("ETW: KakaoTalk started pid=%lu (%s)", pid, wide_to_utf8(image).c_str());
             g_app.start_storm(pid);
         }

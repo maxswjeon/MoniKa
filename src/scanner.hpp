@@ -20,6 +20,12 @@ class Scanner {
     using HitFn = std::function<void(const DekHit&, uintptr_t)>;
     static int scan_process(DWORD pid, Oracle& oracle, const HitFn& onHit);
 
+    // Anchor-free fallback for clients whose codec record layout is unknown
+    // (Qt KakaoTalkUI 26.x): every 8-aligned, high-entropy 32-byte window is
+    // validated against `files` (fullPath, rel) - pass only currently-open DBs
+    // to keep it cheap. Runs on several threads, each with its own Oracle.
+    static int scan_process_entropy(DWORD pid, const vector<std::pair<wstring, string>>& files, const HitFn& onHit);
+
     // Storm mode: fast anchor-only pass, NO AES/validation. Calls onCand for every
     // 0x88-anchored, low-zero 32-byte window. Cheap enough to run repeatedly during
     // KakaoTalk's startup open-storm; validate the accumulated candidates later.
