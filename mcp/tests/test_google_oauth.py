@@ -243,6 +243,14 @@ def test_transport_security_allows_public_host():
     assert "https://desktop.tail.ts.net" in settings.allowed_origins
     assert "127.0.0.1:*" in settings.allowed_hosts
     assert transport_security("100.64.0.2", None) is None
+    ported = transport_security("127.0.0.1", "https://dev.tail.ts.net:10000/mcp")
+    assert {"dev.tail.ts.net", "dev.tail.ts.net:*"} <= set(ported.allowed_hosts)
+    assert "https://dev.tail.ts.net:10000" in ported.allowed_origins
+    assert transport_security("127.0.0.1", "http://localhost:8770/mcp").allowed_hosts == [
+        "127.0.0.1:*",
+        "localhost:*",
+        "[::1]:*",
+    ]
 
 
 def test_serve_bounds_graceful_shutdown(monkeypatch):

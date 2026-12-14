@@ -51,27 +51,25 @@ def resolve_bind_host(configured_host: str) -> str:
     return str(addresses[0])
 
 
-def transport_security(bind_host: str, *public_urls: str | None) -> TransportSecuritySettings | None:
-    """DNS-rebinding settings that also accept the configured public URLs.
+_LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def transport_security(bind_host: str, public_url: str | None) -> TransportSecuritySettings | None:
+    """DNS-rebinding settings that also accept the configured public URL.
 
     The SDK only allows localhost Host/Origin headers when bound to loopback, which
     rejects requests forwarded by a TLS proxy such as Tailscale Serve. Returns None
-    (the SDK default) when no public URL adds anything.
+    (the SDK default: no check) for a non-loopback bind without a public URL.
     """
+    parts = urlsplit(public_url) if public_url else None
+    public = parts if parts and parts.hostname and parts.hostname not in _LOOPBACK else None
+    if public is None and bind_host not in _LOOPBACK:
+        return None
     hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
     origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
-    extra = False
-    for url in public_urls:
-        if not url:
-            continue
-        parts = urlsplit(url)
-        if not parts.hostname or parts.hostname in ("127.0.0.1", "localhost", "::1"):
-            continue
-        hosts += [parts.netloc, f"{parts.hostname}:*"]
-        origins.append(f"{parts.scheme}://{parts.netloc}")
-        extra = True
-    if not extra and bind_host not in ("127.0.0.1", "localhost", "::1"):
-        return None
+    if public is not None:
+        hosts += [public.hostname, f"{public.hostname}:*"]
+        origins.append(f"{public.scheme}://{public.netloc}")
     return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts, allowed_origins=origins)
 
 

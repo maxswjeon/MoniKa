@@ -66,7 +66,7 @@ def _secret(name: str) -> str | None:
     return os.environ.get(name)
 
 
-def google_provider(public_url: str) -> GoogleOAuthProvider:
+def google_provider(origin: str, public_url: str) -> GoogleOAuthProvider:
     client_id = os.environ.get("MONIKA_GOOGLE_CLIENT_ID")
     client_secret = _secret("MONIKA_GOOGLE_CLIENT_SECRET")
     emails = {e for e in os.environ.get("MONIKA_ALLOWED_EMAILS", "").split(",") if e.strip()}
@@ -74,10 +74,9 @@ def google_provider(public_url: str) -> GoogleOAuthProvider:
         raise RuntimeError(
             "Google auth needs MONIKA_GOOGLE_CLIENT_ID, MONIKA_GOOGLE_CLIENT_SECRET(_FILE) and MONIKA_ALLOWED_EMAILS"
         )
-    parts = urlsplit(public_url)
     state = os.environ.get("MONIKA_ROUTER_STATE")
     return GoogleOAuthProvider(
-        base_url=f"{parts.scheme}://{parts.netloc}",
+        base_url=origin,
         resource_url=public_url,
         google_client_id=client_id,
         allowed_emails=emails,
@@ -91,12 +90,13 @@ def make_router(instances: list[Instance]) -> MCPServer:
     mode = os.environ.get("MONIKA_ROUTER_AUTH", "tokens")
     if mode == "google":
         parts = urlsplit(public_url)
-        provider = google_provider(public_url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        provider = google_provider(origin, public_url)
         router = MCPServer(
             "MoniKa Router",
             auth_server_provider=provider,
             auth=AuthSettings(
-                issuer_url=AnyHttpUrl(f"{parts.scheme}://{parts.netloc}"),
+                issuer_url=AnyHttpUrl(origin),
                 resource_server_url=AnyHttpUrl(public_url),
                 validate_token_resource=True,
                 required_scopes=[SCOPE],
