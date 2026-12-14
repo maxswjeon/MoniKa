@@ -336,14 +336,155 @@ def test_transport_security_allows_public_host():
     ]
 
 
-def test_serve_bounds_graceful_shutdown(monkeypatch):
-    import uvicorn
-    from monika_mcp.network import GRACEFUL_SHUTDOWN_SECONDS, serve
+def _tokens_env(monkeypatch, token: str) -> None:
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    entry = {"client_id": "test", "scopes": ["monika:read"], "expires_at": int(time.time()) + 600}
+    monkeypatch.setenv("MONIKA_MCP_ISSUER_URL", "http://127.0.0.1:8765/")
+    monkeypatch.setenv("MONIKA_MCP_TOKENS_JSON", json.dumps({digest: entry}))
+
+
+def test_build_uvicorn_server_bounds_graceful_shutdown(monkeypatch):
+    import logging
+
+    from monika_mcp.network import GRACEFUL_SHUTDOWN_SECONDS, build_uvicorn_server, drop_shutdown_cancellations
     from monika_mcp.server import make_server
 
-    monkeypatch.setenv("MONIKA_MCP_ISSUER_URL", "http://127.0.0.1:8765/")
-    seen = {}
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: seen.update(app=app, **kwargs))
-    serve(make_server(None), "127.0.0.1", 8765, "https://desktop.tail.ts.net:8443/mcp")
-    assert seen["timeout_graceful_shutdown"] == GRACEFUL_SHUTDOWN_SECONDS <= 5
-    assert (seen["host"], seen["port"]) == ("127.0.0.1", 8765)
+    _tokens_env(monkeypatch, "t")
+    server = build_uvicorn_server(make_server(None), "127.0.0.1", 8765, "https://desktop.tail.ts.net:8443/mcp")
+    assert server.config.timeout_graceful_shutdown == GRACEFUL_SHUTDOWN_SECONDS <= 5
+    assert (server.config.host, server.config.port) == ("127.0.0.1", 8765)
+    assert drop_shutdown_cancellations in logging.getLogger("uvicorn.error").filters
+
+
+def test_drop_shutdown_cancellations_is_narrow():
+    import asyncio
+    import logging
+
+    from monika_mcp.network import drop_shutdown_cancellations
+
+    def record(exc: BaseException) -> logging.LogRecord:
+        return logging.LogRecord(
+            "uvicorn.error", logging.ERROR, __file__, 1, "Exception in ASGI application\n", None, (type(exc), exc, None)
+        )
+
+    assert not drop_shutdown_cancellations(
+        record(asyncio.CancelledError("Task cancelled, timeout graceful shutdown exceeded"))
+    )
+    assert drop_shutdown_cancellations(record(asyncio.CancelledError()))
+    assert drop_shutdown_cancellations(record(RuntimeError("timeout graceful shutdown exceeded")))
+
+
+@pytest.mark.anyio
+async def test_shutdown_with_open_stream_is_quiet(monkeypatch):
+    """A client holding the MCP GET stream open (as T3/Claude Code do) must not make a
+    stop hang past the graceful timeout, nor log a traceback per cancelled stream."""
+    import asyncio
+    import logging
+    import socket
+
+    from monika_mcp import network
+    from monika_mcp.server import make_server
+
+    token = "shutdown-test-token"
+    _tokens_env(monkeypatch, token)
+    monkeypatch.setattr(network, "GRACEFUL_SHUTDOWN_SECONDS", 0.5)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/mcp"
+    mcp_server = make_server(None)
+
+    @mcp_server.custom_route("/hang", methods=["GET"])
+    async def hang(request):  # stands in for an in-flight call that ignores disconnects
+        await asyncio.sleep(60)
+
+    server = network.build_uvicorn_server(mcp_server, "127.0.0.1", port, None)
+
+    records: list[logging.LogRecord] = []
+    collector = logging.Handler()
+    collector.emit = records.append  # uvicorn loggers do not propagate to caplog
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    uvicorn_error.addHandler(collector)
+    task = asyncio.create_task(server.serve())
+    try:
+        while not server.started:
+            await asyncio.sleep(0.05)
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
+        async with httpx2.AsyncClient(headers=headers, timeout=10) as http:
+            init = await http.post(
+                url,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "t", "version": "0"},
+                    },
+                },
+            )
+            session = {"mcp-session-id": init.headers["mcp-session-id"]}
+            await http.post(url, headers=session, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            opened = asyncio.Event()
+
+            async def hold_stream():
+                async with http.stream("GET", url, headers={**session, "Accept": "text/event-stream"}) as response:
+                    assert response.status_code == 200
+                    opened.set()
+                    async for _ in response.aiter_bytes():
+                        pass
+
+            reader = asyncio.create_task(hold_stream())
+            hanging = asyncio.create_task(http.get(f"http://127.0.0.1:{port}/hang"))
+            await asyncio.wait_for(opened.wait(), timeout=5)
+            await asyncio.sleep(0.2)
+            started = asyncio.get_running_loop().time()
+            server.should_exit = True
+            await asyncio.wait_for(task, timeout=10)
+            elapsed = asyncio.get_running_loop().time() - started
+            for pending in (reader, hanging):
+                pending.cancel()
+            await asyncio.gather(reader, hanging, return_exceptions=True)
+    finally:
+        uvicorn_error.removeHandler(collector)
+        server.should_exit = True
+        await asyncio.gather(task, return_exceptions=True)
+
+    messages = [r.getMessage() for r in records]
+    assert any("timeout graceful shutdown exceeded" in m for m in messages), messages  # tasks were cancelled
+    assert not any("Exception in ASGI application" in m for m in messages), messages
+    assert elapsed < 5
+
+
+@pytest.mark.anyio
+async def test_unlocked_instances_reports_failures(monkeypatch, caplog):
+    import logging
+
+    from monika_mcp.config import Instance
+
+    _tokens_env(monkeypatch, "t")
+    monkeypatch.setenv("MONIKA_ROUTER_AUTH", "tokens")
+
+    async def fake_call(instance, tool, arguments):
+        if instance.name == "down":
+            raise ConnectionError("connection refused")
+        return {"session": "signed_in"}
+
+    monkeypatch.setattr(router_module, "call", fake_call)
+    router = router_module.make_router(
+        [Instance("up", "https://up/mcp", "a"), Instance("down", "https://down/mcp", "b")]
+    )
+    caplog.set_level(logging.WARNING, logger=router_module.__name__)
+    result = await router.call_tool("unlocked_instances", {})
+    payload = result.structured_content if hasattr(result, "structured_content") else result
+    rows = payload["result"] if isinstance(payload, dict) and "result" in payload else payload
+    by_name = {row["name"]: row for row in rows}
+    assert by_name["up"]["reachable"] is True and "error" not in by_name["up"]
+    assert by_name["down"] == {
+        "name": "down",
+        "reachable": False,
+        "status": None,
+        "error": "ConnectionError: connection refused",
+    }
+    assert any("down" in r.getMessage() and "connection refused" in r.getMessage() for r in caplog.records)

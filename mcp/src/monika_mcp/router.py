@@ -176,11 +176,15 @@ def make_router(instances: list[Instance]) -> MCPServer:
         """Ask all configured MoniKa instances which are reachable and unlocked."""
 
         async def probe(item: Instance) -> dict:
+            # One unreachable instance must not fail the whole listing, so report it as
+            # unreachable, but keep the cause in the response and the log.
             try:
                 status = await asyncio.wait_for(call(item, "instance_status", {}), timeout=5)
                 return {"name": item.name, "reachable": True, "status": status}
-            except Exception:
-                return {"name": item.name, "reachable": False, "status": None}
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}".rstrip(": ")
+                logger.warning("instance %s is unreachable: %s", item.name, error)
+                return {"name": item.name, "reachable": False, "status": None, "error": error}
 
         return await asyncio.gather(*(probe(item) for item in instances))
 

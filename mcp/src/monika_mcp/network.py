@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import logging
 import subprocess
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -73,16 +75,38 @@ def transport_security(bind_host: str, public_url: str | None) -> TransportSecur
     return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts, allowed_origins=origins)
 
 
-def serve(server: MCPServer, host: str, port: int, public_url: str | None) -> None:
-    """Run ``server`` over streamable HTTP like ``MCPServer.run`` does, plus the
-    public-URL DNS-rebinding allowlist and a bounded graceful shutdown."""
+_SHUTDOWN_CANCEL = "timeout graceful shutdown exceeded"
+
+
+def drop_shutdown_cancellations(record: logging.LogRecord) -> bool:
+    """Logging filter for ``uvicorn.error``.
+
+    When the graceful-shutdown timeout expires, uvicorn cancels every open MCP stream and
+    logs a full "Exception in ASGI application" traceback for each. Its own one-line
+    "Cancel N running task(s), timeout graceful shutdown exceeded" already reports that,
+    so drop only those per-stream CancelledError records; any other error still logs.
+    """
+    exc = record.exc_info[1] if record.exc_info else None
+    return not (isinstance(exc, asyncio.CancelledError) and _SHUTDOWN_CANCEL in str(exc))
+
+
+def build_uvicorn_server(server: MCPServer, host: str, port: int, public_url: str | None):
+    """uvicorn server for ``server`` over streamable HTTP, like ``MCPServer.run``, plus the
+    public-URL DNS-rebinding allowlist and a bounded, quiet graceful shutdown."""
     import uvicorn
 
     app = server.streamable_http_app(transport_security=transport_security(host, public_url), host=host)
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host=host,
         port=port,
         log_level=server.settings.log_level.lower(),
         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
     )
+    # Config() applies uvicorn's logging config, so attach the filter afterwards.
+    logging.getLogger("uvicorn.error").addFilter(drop_shutdown_cancellations)
+    return uvicorn.Server(config)
+
+
+def serve(server: MCPServer, host: str, port: int, public_url: str | None) -> None:
+    build_uvicorn_server(server, host, port, public_url).run()
