@@ -11,6 +11,10 @@ struct SessionInfo {
     string hashedTalkUserId;
 };
 
+// Cheap pre-filter for 32-byte key candidates: at most 2 zero bytes and at least
+// 24 distinct byte values, which random keys pass and pointers/text/counters fail.
+bool high_entropy32(const uint8_t* key32);
+
 // Scans process `pid`: for every private, committed, readable region, finds the
 // 0x88 anchor records and verifies the following 32 bytes as a DEK via `oracle`.
 // Calls `onHit` for each verified DEK. Returns number of DEKs found (deduped by rel).
@@ -19,6 +23,12 @@ class Scanner {
     // onHit(hit, virtualAddress). Return value ignored.
     using HitFn = std::function<void(const DekHit&, uintptr_t)>;
     static int scan_process(DWORD pid, Oracle& oracle, const HitFn& onHit);
+
+    // Anchor-free fallback for clients whose codec record layout is unknown
+    // (Qt KakaoTalkUI 26.x): every 8-aligned, high-entropy 32-byte window is
+    // validated against `files` (fullPath, rel) - pass only currently-open DBs
+    // to keep it cheap. Runs on several threads, each with its own Oracle.
+    static int scan_process_entropy(DWORD pid, const vector<std::pair<wstring, string>>& files, const HitFn& onHit);
 
     // Storm mode: fast anchor-only pass, NO AES/validation. Calls onCand for every
     // 0x88-anchored, low-zero 32-byte window. Cheap enough to run repeatedly during

@@ -1,5 +1,6 @@
 // app.cpp
 #include "app.hpp"
+#include "profile.hpp"
 #include "scanner.hpp"
 #include <tlhelp32.h>
 #include <algorithm>
@@ -7,58 +8,8 @@
 
 namespace kw {
 
-static string profile_id_from_dir(const wstring& userDir) {
-    size_t slash = userDir.find_last_of(L"\\/");
-    return wide_to_utf8(userDir.substr(slash == wstring::npos ? 0 : slash + 1));
-}
-
-// Find %LOCALAPPDATA%\Kakao\KakaoTalk\users\<40hex> that contains keystore.bin
-static wstring discover_user_dir() {
-    wstring base = env_var(L"LOCALAPPDATA");
-    if (base.empty())
-        return L"";
-    wstring users = base + L"\\Kakao\\KakaoTalk\\users";
-    if (!dir_exists(users))
-        return L"";
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((users + L"\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE)
-        return L"";
-    wstring best;
-    ULONGLONG bestWrite = 0;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-            continue;
-        wstring name = fd.cFileName;
-        if (name.size() != 40)
-            continue; // 40-hex user hash
-        bool hex = true;
-        for (wchar_t c : name)
-            if (!iswxdigit(c)) {
-                hex = false;
-                break;
-            }
-        if (!hex)
-            continue;
-        wstring cand = users + L"\\" + name;
-        WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (dir_exists(cand) &&
-            GetFileAttributesExW((cand + L"\\keystore.bin").c_str(), GetFileExInfoStandard, &data)) {
-            ULARGE_INTEGER t;
-            t.LowPart = data.ftLastWriteTime.dwLowDateTime;
-            t.HighPart = data.ftLastWriteTime.dwHighDateTime;
-            if (best.empty() || t.QuadPart > bestWrite) {
-                best = cand;
-                bestWrite = t.QuadPart;
-            }
-        }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return best;
-}
-
 bool App::init() {
-    userDir_ = discover_user_dir();
+    userDir_ = discover_user_dir(env_var(L"LOCALAPPDATA"));
     if (userDir_.empty()) {
         LOGE("could not find KakaoTalk user dir under %%LOCALAPPDATA%%");
         return false;
@@ -234,16 +185,45 @@ void App::scan_pid(DWORD pid) {
     std::lock_guard<std::mutex> lk(scanMu_);
     LOGI("scanning KakaoTalk pid=%lu ...", pid);
     int newly = 0;
-    int resident = Scanner::scan_process(pid, oracle_, [&](const DekHit& hit, uintptr_t va) {
-        bool isNew = cache_.put_dek(hit);
-        if (isNew) {
-            ++newly;
-            LOGI("  armed DEK: %s (reserved=%d) @0x%llx", hit.rel.c_str(), hit.reserved, (unsigned long long)va);
-        }
-    });
+    auto arm = [&](const char* via) {
+        return [&, via](const DekHit& hit, uintptr_t va) {
+            if (cache_.put_dek(hit)) {
+                ++newly;
+                LOGI("  armed DEK%s: %s (reserved=%d) @0x%llx", via, hit.rel.c_str(), hit.reserved,
+                     (unsigned long long)va);
+            }
+        };
+    };
+    int resident = Scanner::scan_process(pid, oracle_, arm(""));
+    // Fallback for clients without the legacy 0x88 codec anchor: test only DBs
+    // that are open right now (they have a -wal) and still lack a DEK, plus one
+    // cached DB while this process is unconfirmed so a resident key can confirm it.
+    vector<std::pair<wstring, string>> open;
+    bool revalidate = pid != confirmedPid_;
+    wstring chatDir = userDir_ + L"\\chat_data";
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW((chatDir + L"\\*.edb-wal").c_str(), &fd);
+    if (fh != INVALID_HANDLE_VALUE) {
+        do {
+            wstring wal = fd.cFileName;
+            wstring edb = wal.substr(0, wal.size() - 4);
+            string rel = "chat_data\\" + wide_to_utf8(edb);
+            bool cached = cache_.has_dek(rel);
+            if (!cached || revalidate) {
+                open.emplace_back(chatDir + L"\\" + edb, rel);
+                if (cached)
+                    revalidate = false;
+            }
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    resident += Scanner::scan_process_entropy(pid, open, arm(" (entropy)"));
     SessionInfo session = Scanner::inspect_session(pid);
-    if (session.state == "signed_in_candidate" && resident > 0)
+    // Once confirmed, rescans skip cached DBs and may find no resident key, so an
+    // earlier confirmation for this same process still counts.
+    if (session.state == "signed_in_candidate" && (resident > 0 || pid == confirmedPid_))
         session.state = "signed_in";
+    confirmedPid_ = session.state == "signed_in" ? pid : 0;
     cache_.put_session(session.state, profile_id_from_dir(userDir_), session.hashedTalkUserId);
     LOGI("scan done: %d newly-armed", newly);
     refresh_armed_();
@@ -307,7 +287,7 @@ DWORD App::find_kakaotalk_pid() {
     DWORD pid = 0;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (to_lower(pe.szExeFile) == KAKAO_IMAGE) {
+            if (is_kakao_image(pe.szExeFile)) {
                 pid = pe.th32ProcessID;
                 break;
             }
@@ -361,8 +341,10 @@ void App::on_file_event(const wstring& fullPath, bool added) {
         if (oracle_.add_edb(edbFull, rel) && oracle_.file_count() > oldFileCount)
             requeue_tried_candidates_();
         DWORD pid = find_kakaotalk_pid();
-        if (pid)
+        if (pid) {
             request_storm_tick(pid);
+            request_scan(pid, 3000); // coalesced; covers anchor-less clients
+        }
     }
 }
 

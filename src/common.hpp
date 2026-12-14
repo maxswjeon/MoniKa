@@ -184,5 +184,12 @@ static const size_t DEK_OFFSET_COUNT = sizeof(DEK_OFFSETS) / sizeof(DEK_OFFSETS[
 static const size_t DEK_MAX_OFFSET = 56;
 static const int RESERVED_CANDS[] = {80, 48, 64, 16, 32, 96};
 static const int RESERVED_NCAND = 6;
-static const wchar_t* KAKAO_IMAGE = L"kakaotalk.exe";
+// Legacy Win32 client and the Qt-based client (26.x) that replaced it.
+static const wchar_t* KAKAO_IMAGES[] = {L"kakaotalk.exe", L"kakaotalkui.exe"};
+inline bool is_kakao_image(const wstring& image) {
+    for (const wchar_t* name : KAKAO_IMAGES)
+        if (iends_with(image, name))
+            return true;
+    return false;
+}
 } // namespace kw

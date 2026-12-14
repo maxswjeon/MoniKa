@@ -21,7 +21,7 @@ if errorlevel 1 (
 
 if not exist x64\Release mkdir x64\Release
 cl /nologo /std:c++17 /EHsc /O2 /W3 /MD /DUNICODE /D_UNICODE ^
-   src\main.cpp src\app.cpp src\oracle.cpp src\scanner.cpp ^
+   src\main.cpp src\app.cpp src\profile.cpp src\oracle.cpp src\scanner.cpp ^
    src\dek_cache.cpp src\etw.cpp src\watcher.cpp src\tray.cpp ^
    /Fe:x64\Release\MoniKa.exe /Fo:x64\Release\ ^
    /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED ^

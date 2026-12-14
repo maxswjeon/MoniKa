@@ -106,7 +106,7 @@ class MonikaStore:
             if not IDENTIFIER.fullmatch(table):
                 continue
             columns = [r[1] for r in db.execute(f'PRAGMA table_info("{table}")')]
-            time_col = next((c for c in ("send_at", "created_at", "timestamp", "time") if c in columns), None)
+            time_col = next((c for c in ("send_at", "sendAt", "created_at", "timestamp", "time") if c in columns), None)
             id_col = next((c for c in ("id", "logId", "log_id") if c in columns), None)
             if time_col:
                 return table, time_col, id_col
