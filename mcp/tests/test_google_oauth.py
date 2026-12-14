@@ -99,6 +99,7 @@ async def test_google_sign_in_issues_router_tokens(google_env):
             assert prm["authorization_servers"][0].rstrip("/") == "https://router.example.ts.net"
             meta = (await http.get("/.well-known/oauth-authorization-server")).json()
             assert meta["registration_endpoint"] == "https://router.example.ts.net/register"
+            assert "none" in meta["token_endpoint_auth_methods_supported"]
 
             unauthenticated = await http.post("/mcp", json={})
             assert unauthenticated.status_code == 401

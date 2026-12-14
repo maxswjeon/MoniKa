@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import httpx2
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
+from mcp.server.auth import routes as auth_routes
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
@@ -23,6 +24,22 @@ from .google_oauth import CALLBACK_PATH, SCOPE, GoogleOAuthProvider, google_exch
 from .network import resolve_bind_host, transport_security
 
 logger = logging.getLogger(__name__)
+
+_sdk_build_metadata = auth_routes.build_metadata
+
+
+def _build_metadata_with_public_clients(*args, **kwargs):
+    # The SDK accepts token_endpoint_auth_method "none" (public PKCE clients) at /register
+    # and /token but leaves it out of the advertised methods; strict clients then refuse
+    # to register as public clients. Advertise what the server actually accepts.
+    metadata = _sdk_build_metadata(*args, **kwargs)
+    methods = list(metadata.token_endpoint_auth_methods_supported or [])
+    if "none" not in methods:
+        metadata.token_endpoint_auth_methods_supported = [*methods, "none"]
+    return metadata
+
+
+auth_routes.build_metadata = _build_metadata_with_public_clients
 
 
 async def call(instance: Instance, tool: str, arguments: dict) -> object:
