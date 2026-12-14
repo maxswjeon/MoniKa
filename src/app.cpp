@@ -12,8 +12,6 @@ static string profile_id_from_dir(const wstring& userDir) {
     return wide_to_utf8(userDir.substr(slash == wstring::npos ? 0 : slash + 1));
 }
 
-// Find %LOCALAPPDATA%\Kakao\{Talk,KakaoTalk}\users\<40hex> with the most recently
-// written chat_data (Qt client 26.x moved data to Kakao\Talk and has no keystore.bin).
 static bool write_time(const wstring& path, ULONGLONG& out) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
@@ -25,6 +23,31 @@ static bool write_time(const wstring& path, ULONGLONG& out) {
     return true;
 }
 
+// Newest write among a directory's files: the directory's own timestamp only moves
+// when entries are added or removed, not when a database is written.
+static bool newest_file_write(const wstring& dir, ULONGLONG& out) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    bool any = false;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        ULARGE_INTEGER t;
+        t.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+        t.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+        if (!any || t.QuadPart > out)
+            out = t.QuadPart;
+        any = true;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return any;
+}
+
+// Find %LOCALAPPDATA%\Kakao\{Talk,KakaoTalk}\users\<40hex> with the most recent
+// chat_data file or keystore.bin write (Qt client 26.x moved data to Kakao\Talk and
+// has no keystore.bin).
 static wstring discover_user_dir() {
     wstring base = env_var(L"LOCALAPPDATA");
     if (base.empty())
@@ -54,9 +77,12 @@ static wstring discover_user_dir() {
             if (!hex)
                 continue;
             wstring cand = users + L"\\" + name;
-            ULONGLONG t = 0;
-            if (!write_time(cand + L"\\chat_data", t) && !write_time(cand + L"\\keystore.bin", t))
+            ULONGLONG t = 0, keyT = 0;
+            bool hasData = newest_file_write(cand + L"\\chat_data", t);
+            bool hasKey = write_time(cand + L"\\keystore.bin", keyT);
+            if (!hasData && !hasKey)
                 continue;
+            t = std::max(t, keyT);
             if (best.empty() || t > bestWrite) {
                 best = cand;
                 bestWrite = t;
@@ -272,8 +298,11 @@ void App::scan_pid(DWORD pid) {
     }
     resident += Scanner::scan_process_entropy(pid, open, arm(" (entropy)"));
     SessionInfo session = Scanner::inspect_session(pid);
-    if (session.state == "signed_in_candidate" && resident > 0)
+    // Once every open DB is armed, rescans find no resident key (cached DBs are skipped),
+    // so an earlier confirmation for this same process still counts.
+    if (session.state == "signed_in_candidate" && (resident > 0 || pid == confirmedPid_))
         session.state = "signed_in";
+    confirmedPid_ = session.state == "signed_in" ? pid : 0;
     cache_.put_session(session.state, profile_id_from_dir(userDir_), session.hashedTalkUserId);
     LOGI("scan done: %d newly-armed", newly);
     refresh_armed_();

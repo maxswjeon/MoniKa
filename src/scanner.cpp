@@ -178,7 +178,7 @@ int Scanner::scan_process_entropy(DWORD pid, const vector<std::pair<wstring, str
         for (size_t i; (i = nextRegion++) < regions.size();) {
             const Region r = regions[i];
             for (size_t pos = 0; pos < r.size; pos += CHUNK) {
-                // overlap by DEK_LEN-8 so 8-aligned windows straddling chunks are seen once
+                // overlap by DEK_LEN-8: the previous read could not hold these 8-aligned windows whole
                 size_t readPos = pos ? pos - (DEK_LEN - 8) : 0;
                 size_t want = std::min(CHUNK + (pos ? DEK_LEN - 8 : 0), r.size - readPos);
                 buf.resize(want);
@@ -186,8 +186,6 @@ int Scanner::scan_process_entropy(DWORD pid, const vector<std::pair<wstring, str
                 ReadProcessMemory(hp, (LPCVOID)(r.base + readPos), buf.data(), want, &got);
                 scanned += got;
                 for (size_t off = 0; off + DEK_LEN <= got; off += 8) {
-                    if (pos && readPos + off < pos)
-                        continue;
                     const uint8_t* k = &buf[off];
                     if (!high_entropy32(k))
                         continue;

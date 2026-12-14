@@ -46,6 +46,7 @@ class App {
     DekCache cache_;
     std::atomic<int> armed_{0};
     std::mutex scanMu_;
+    DWORD confirmedPid_ = 0; // pid whose session scan_pid confirmed signed_in; guarded by scanMu_
 
     enum class JobMode { Normal, StormCollect, Validate, RefreshEdbList };
     struct ScanJob {
