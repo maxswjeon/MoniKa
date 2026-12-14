@@ -21,7 +21,7 @@ from mcp import Client
 from .auth import EnvironmentTokenVerifier
 from .config import Instance, instance_config
 from .google_oauth import CALLBACK_PATH, SCOPE, GoogleOAuthProvider, google_exchange
-from .network import resolve_bind_host, transport_security
+from .network import resolve_bind_host, serve
 
 logger = logging.getLogger(__name__)
 
@@ -163,12 +163,7 @@ def make_router(instances: list[Instance]) -> MCPServer:
 def main() -> None:
     router = make_router(instance_config())
     host = resolve_bind_host(os.environ.get("MONIKA_ROUTER_HOST", "127.0.0.1"))
-    router.run(
-        transport="streamable-http",
-        host=host,
-        port=int(os.environ.get("MONIKA_ROUTER_PORT", "8770")),
-        transport_security=transport_security(host, os.environ.get("MONIKA_ROUTER_PUBLIC_URL")),
-    )
+    serve(router, host, int(os.environ.get("MONIKA_ROUTER_PORT", "8770")), os.environ.get("MONIKA_ROUTER_PUBLIC_URL"))
 
 
 if __name__ == "__main__":

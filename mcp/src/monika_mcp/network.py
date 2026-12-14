@@ -2,9 +2,17 @@ from __future__ import annotations
 
 import ipaddress
 import subprocess
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from mcp.server.transport_security import TransportSecuritySettings
+
+if TYPE_CHECKING:
+    from mcp.server import MCPServer
+
+# Open MCP streams (clients keep a GET stream open) would otherwise hold a SIGTERM'd
+# uvicorn in "Waiting for connections to close" until the service manager SIGKILLs it.
+GRACEFUL_SHUTDOWN_SECONDS = 2
 
 _TAILSCALE_IPV4 = ipaddress.ip_network("100.64.0.0/10")
 
@@ -65,3 +73,18 @@ def transport_security(bind_host: str, *public_urls: str | None) -> TransportSec
     if not extra and bind_host not in ("127.0.0.1", "localhost", "::1"):
         return None
     return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts, allowed_origins=origins)
+
+
+def serve(server: MCPServer, host: str, port: int, public_url: str | None) -> None:
+    """Run ``server`` over streamable HTTP like ``MCPServer.run`` does, plus the
+    public-URL DNS-rebinding allowlist and a bounded graceful shutdown."""
+    import uvicorn
+
+    app = server.streamable_http_app(transport_security=transport_security(host, public_url), host=host)
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level=server.settings.log_level.lower(),
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
+    )

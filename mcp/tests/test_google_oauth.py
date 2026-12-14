@@ -243,3 +243,16 @@ def test_transport_security_allows_public_host():
     assert "https://desktop.tail.ts.net" in settings.allowed_origins
     assert "127.0.0.1:*" in settings.allowed_hosts
     assert transport_security("100.64.0.2", None) is None
+
+
+def test_serve_bounds_graceful_shutdown(monkeypatch):
+    import uvicorn
+    from monika_mcp.network import GRACEFUL_SHUTDOWN_SECONDS, serve
+    from monika_mcp.server import make_server
+
+    monkeypatch.setenv("MONIKA_MCP_ISSUER_URL", "http://127.0.0.1:8765/")
+    seen = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: seen.update(app=app, **kwargs))
+    serve(make_server(None), "127.0.0.1", 8765, "https://desktop.tail.ts.net:8443/mcp")
+    assert seen["timeout_graceful_shutdown"] == GRACEFUL_SHUTDOWN_SECONDS <= 5
+    assert (seen["host"], seen["port"]) == ("127.0.0.1", 8765)
