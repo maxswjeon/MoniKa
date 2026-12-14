@@ -1,5 +1,6 @@
 // scanner.cpp
 #include "scanner.hpp"
+#include <restartmanager.h>
 #include <set>
 #include <array>
 #include <algorithm>
@@ -7,6 +8,8 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#pragma comment(lib, "rstrtmgr.lib")
+
 namespace kw {
 
 struct SecureKey32 {
@@ -251,11 +254,44 @@ static string json_hex_field(const uint8_t* data, size_t size, const char* field
     return string(reinterpret_cast<const char*>(begin), reinterpret_cast<const char*>(end));
 }
 
-SessionInfo Scanner::inspect_session(DWORD pid) {
+bool process_holds_file(DWORD pid, const wstring& path) {
+    DWORD session = 0;
+    WCHAR key[CCH_RM_SESSION_KEY + 1] = {};
+    if (RmStartSession(&session, 0, key) != ERROR_SUCCESS)
+        return false;
+    bool held = false;
+    LPCWSTR files[] = {path.c_str()};
+    UINT needed = 0, count = 16;
+    RM_PROCESS_INFO info[16];
+    DWORD reasons = 0;
+    if (RmRegisterResources(session, 1, files, 0, nullptr, 0, nullptr) == ERROR_SUCCESS &&
+        RmGetList(session, &needed, &count, info, &reasons) == ERROR_SUCCESS)
+        for (UINT i = 0; i < count; ++i)
+            held = held || info[i].Process.dwProcessId == pid;
+    RmEndSession(session);
+    return held;
+}
+
+static wstring process_image(HANDLE hp) {
+    wchar_t image[MAX_PATH];
+    DWORD length = MAX_PATH;
+    return QueryFullProcessImageNameW(hp, 0, image, &length) ? wstring(image, length) : wstring();
+}
+
+SessionInfo Scanner::inspect_session(DWORD pid, const wstring& userDir) {
     SessionInfo info;
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hp)
         return info;
+
+    // The Qt client keeps no login-scene markers apart from signed-in memory, but it
+    // holds the chat list database open exactly while an account is signed in.
+    if (iends_with(process_image(hp), L"kakaotalkui.exe")) {
+        CloseHandle(hp);
+        bool open = process_holds_file(pid, userDir + L"\\chat_data\\chatListInfo.edb");
+        info.state = open ? "signed_in_candidate" : "signed_out";
+        return info;
+    }
 
     const char* markers[] = {"S_LOGIN_100068", "login_img_line.png", "should_prevent_auto_login_once = no"};
     bool found[] = {false, false, false};

@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include "oracle.hpp"
 #include "dek_cache.hpp"
+#include "scanner.hpp"
 #include <functional>
 #include <atomic>
 #include <condition_variable>
@@ -47,8 +48,14 @@ class App {
     std::atomic<int> armed_{0};
     std::mutex scanMu_;
     DWORD confirmedPid_ = 0; // pid whose session scan_pid confirmed signed_in; guarded by scanMu_
+    // Records and returns the session state from inspect_session; caller holds scanMu_.
+    string record_session_(DWORD pid, SessionInfo session, bool residentKey);
+    // Re-inspects the session alone: a logout changes no database, so no file event
+    // would otherwise refresh the recorded state.
+    void check_session_(DWORD pid);
+    void schedule_session_check_(DWORD pid);
 
-    enum class JobMode { Normal, StormCollect, Validate, RefreshEdbList };
+    enum class JobMode { Normal, StormCollect, Validate, RefreshEdbList, Session };
     struct ScanJob {
         DWORD pid;
         std::chrono::steady_clock::time_point due;
