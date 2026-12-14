@@ -244,13 +244,16 @@ void App::scan_pid(DWORD pid) {
     std::lock_guard<std::mutex> lk(scanMu_);
     LOGI("scanning KakaoTalk pid=%lu ...", pid);
     int newly = 0;
-    int resident = Scanner::scan_process(pid, oracle_, [&](const DekHit& hit, uintptr_t va) {
-        bool isNew = cache_.put_dek(hit);
-        if (isNew) {
-            ++newly;
-            LOGI("  armed DEK: %s (reserved=%d) @0x%llx", hit.rel.c_str(), hit.reserved, (unsigned long long)va);
-        }
-    });
+    auto arm = [&](const char* via) {
+        return [&, via](const DekHit& hit, uintptr_t va) {
+            if (cache_.put_dek(hit)) {
+                ++newly;
+                LOGI("  armed DEK%s: %s (reserved=%d) @0x%llx", via, hit.rel.c_str(), hit.reserved,
+                     (unsigned long long)va);
+            }
+        };
+    };
+    int resident = Scanner::scan_process(pid, oracle_, arm(""));
     // Fallback for clients without the legacy 0x88 codec anchor: test only DBs
     // that are open right now (they have a -wal) and still lack a DEK.
     vector<std::pair<wstring, string>> open;
@@ -267,14 +270,7 @@ void App::scan_pid(DWORD pid) {
         } while (FindNextFileW(fh, &fd));
         FindClose(fh);
     }
-    resident += Scanner::scan_process_entropy(pid, open, [&](const DekHit& hit, uintptr_t va) {
-        bool isNew = cache_.put_dek(hit);
-        if (isNew) {
-            ++newly;
-            LOGI("  armed DEK (entropy): %s (reserved=%d) @0x%llx", hit.rel.c_str(), hit.reserved,
-                 (unsigned long long)va);
-        }
-    });
+    resident += Scanner::scan_process_entropy(pid, open, arm(" (entropy)"));
     SessionInfo session = Scanner::inspect_session(pid);
     if (session.state == "signed_in_candidate" && resident > 0)
         session.state = "signed_in";

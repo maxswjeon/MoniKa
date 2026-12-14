@@ -167,8 +167,10 @@ int Scanner::scan_process_entropy(DWORD pid, const vector<std::pair<wstring, str
     DWORD t0 = GetTickCount();
     auto worker = [&] {
         Oracle oracle;
-        if (!oracle.init())
+        if (!oracle.init()) {
+            LOGE("entropy scan: BCrypt AES init failed; worker skipped");
             return;
+        }
         for (const auto& f : files)
             oracle.add_edb(f.first, f.second);
         const size_t CHUNK = 4 * 1024 * 1024;
