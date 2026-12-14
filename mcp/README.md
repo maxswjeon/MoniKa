@@ -37,7 +37,7 @@ For an instance, set `MONIKA_USER_DIR` and `MONIKA_MCP_ISSUER_URL`; optionally s
 
 For the router, copy `instances.example.json` outside the repository, restrict its filesystem ACL because it contains upstream bearer tokens, set `MONIKA_MCP_INSTANCES` to that path, and run `monika-mcp-router`. Router callers use a separate token configured through `MONIKA_MCP_TOKENS_JSON`.
 
-For private remote access, follow the [recommended tailnet router deployment](DEPLOYMENT.md). The preferred layout keeps the router on loopback behind Tailscale Serve. Direct binding to the current Tailscale IPv4 is also available by setting `MONIKA_ROUTER_HOST=tailnet`; it requires the Tailscale CLI and does not provide TLS by itself.
+For private remote access, follow the [recommended tailnet router deployment](DEPLOYMENT.md). To have users sign in with Google instead of distributing router tokens, set `MONIKA_ROUTER_AUTH=google`; see [Google sign-in for the router](DEPLOYMENT.md#google-sign-in-for-the-router). The preferred layout keeps the router on loopback behind Tailscale Serve. Direct binding to the current Tailscale IPv4 is also available by setting `MONIKA_ROUTER_HOST=tailnet`; it requires the Tailscale CLI and does not provide TLS by itself.
 
 Maintainers: see [`PUBLISHING.md`](PUBLISHING.md) for the PyPI Trusted Publishing setup and release procedure.
 
