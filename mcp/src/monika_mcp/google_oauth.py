@@ -168,7 +168,7 @@ class GoogleOAuthProvider:
         self._clients = data.get("clients", {})
         self._access = data.get("access", {})
         self._refresh = data.get("refresh", {})
-        self._prune()
+        self._save()  # persist the prune, so grants of removed accounts can't come back later
 
     def _save(self) -> None:
         if not self._state_path:

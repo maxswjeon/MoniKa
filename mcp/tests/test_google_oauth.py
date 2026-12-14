@@ -271,6 +271,9 @@ async def test_removed_account_loses_stored_tokens(tmp_path):
     assert await restarted.load_refresh_token(client, kept.refresh_token) is not None
     assert await restarted.load_access_token(dropped.access_token) is None
     assert await restarted.load_refresh_token(client, dropped.refresh_token) is None
+    # Re-adding the account later does not revive the purged grants.
+    readded = provider({"owner@example.com", "gone@example.com"})
+    assert await readded.load_access_token(dropped.access_token) is None
 
 
 @pytest.mark.anyio
