@@ -8,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include <optional>
 #pragma comment(lib, "rstrtmgr.lib")
 
 namespace kw {
@@ -254,22 +255,30 @@ static string json_hex_field(const uint8_t* data, size_t size, const char* field
     return string(reinterpret_cast<const char*>(begin), reinterpret_cast<const char*>(end));
 }
 
-bool process_holds_file(DWORD pid, const wstring& path) {
+std::optional<bool> process_holds_file(DWORD pid, const wstring& path) {
     DWORD session = 0;
     WCHAR key[CCH_RM_SESSION_KEY + 1] = {};
-    if (RmStartSession(&session, 0, key) != ERROR_SUCCESS)
-        return false;
-    bool held = false;
+    DWORD rc = RmStartSession(&session, 0, key);
+    if (rc != ERROR_SUCCESS) {
+        LOGW("RmStartSession failed: %lu", rc);
+        return std::nullopt;
+    }
     LPCWSTR files[] = {path.c_str()};
     UINT needed = 0, count = 16;
     RM_PROCESS_INFO info[16];
     DWORD reasons = 0;
-    if (RmRegisterResources(session, 1, files, 0, nullptr, 0, nullptr) == ERROR_SUCCESS &&
-        RmGetList(session, &needed, &count, info, &reasons) == ERROR_SUCCESS)
-        for (UINT i = 0; i < count; ++i)
-            held = held || info[i].Process.dwProcessId == pid;
+    rc = RmRegisterResources(session, 1, files, 0, nullptr, 0, nullptr);
+    if (rc == ERROR_SUCCESS)
+        rc = RmGetList(session, &needed, &count, info, &reasons);
     RmEndSession(session);
-    return held;
+    if (rc != ERROR_SUCCESS) {
+        LOGW("Restart Manager query failed: %lu", rc);
+        return std::nullopt;
+    }
+    for (UINT i = 0; i < count; ++i)
+        if (info[i].Process.dwProcessId == pid)
+            return true;
+    return false;
 }
 
 static wstring process_image(HANDLE hp) {
@@ -284,12 +293,12 @@ SessionInfo Scanner::inspect_session(DWORD pid, const wstring& userDir) {
     if (!hp)
         return info;
 
-    // The Qt client keeps no login-scene markers apart from signed-in memory, but it
-    // holds the chat list database open exactly while an account is signed in.
+    // The Qt client's login-scene strings stay in memory while signed in, so they
+    // cannot tell the states apart. It holds the chat list DB open only while signed in.
     if (iends_with(process_image(hp), L"kakaotalkui.exe")) {
         CloseHandle(hp);
-        bool open = process_holds_file(pid, userDir + L"\\chat_data\\chatListInfo.edb");
-        info.state = open ? "signed_in_candidate" : "signed_out";
+        if (auto open = process_holds_file(pid, userDir + L"\\chat_data\\chatListInfo.edb"))
+            info.state = *open ? "signed_in_candidate" : "signed_out";
         return info;
     }
 

@@ -131,16 +131,16 @@ static void test_process_holds_file() {
     GetTempPathW(MAX_PATH, tmp);
     wstring path = wstring(tmp) + L"monika-held-" + std::to_wstring(GetCurrentProcessId()) + L".edb";
     DWORD self = GetCurrentProcessId();
-    CHECK(!process_holds_file(self, path)); // missing file
+    CHECK(process_holds_file(self, path) == false); // missing file
 
     // Same sharing mode SQLite uses, so this mirrors KakaoTalk holding a DB open.
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     CHECK(h != INVALID_HANDLE_VALUE);
-    CHECK(process_holds_file(self, path));
-    CHECK(!process_holds_file(self + 4, path)); // held, but by another pid
+    CHECK(process_holds_file(self, path) == true);
+    CHECK(process_holds_file(self + 4, path) == false); // held, but by another pid
     CloseHandle(h);
-    CHECK(!process_holds_file(self, path));
+    CHECK(process_holds_file(self, path) == false);
     DeleteFileW(path.c_str());
 }
 
