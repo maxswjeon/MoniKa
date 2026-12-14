@@ -10,6 +10,7 @@ from pydantic import AnyHttpUrl
 
 from .auth import EnvironmentTokenVerifier
 from .config import local_app_data
+from .network import transport_security
 from .store import MonikaStore
 
 
@@ -58,10 +59,12 @@ def main() -> None:
     if not user:
         raise SystemExit("MONIKA_USER_DIR must name the KakaoTalk user directory")
     server = make_server(MonikaStore(cache, Path(user)))
+    host = os.environ.get("MONIKA_MCP_HOST", "127.0.0.1")
     server.run(
         transport="streamable-http",
-        host=os.environ.get("MONIKA_MCP_HOST", "127.0.0.1"),
+        host=host,
         port=int(os.environ.get("MONIKA_MCP_PORT", "8765")),
+        transport_security=transport_security(host, os.environ.get("MONIKA_MCP_PUBLIC_URL")),
     )
 
 

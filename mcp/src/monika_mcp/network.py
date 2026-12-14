@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import ipaddress
 import subprocess
+from urllib.parse import urlsplit
+
+from mcp.server.transport_security import TransportSecuritySettings
 
 _TAILSCALE_IPV4 = ipaddress.ip_network("100.64.0.0/10")
 
@@ -38,3 +41,27 @@ def resolve_bind_host(configured_host: str) -> str:
     if len(addresses) != 1:
         raise RuntimeError("cannot resolve a unique Tailscale IPv4 address")
     return str(addresses[0])
+
+
+def transport_security(bind_host: str, *public_urls: str | None) -> TransportSecuritySettings | None:
+    """DNS-rebinding settings that also accept the configured public URLs.
+
+    The SDK only allows localhost Host/Origin headers when bound to loopback, which
+    rejects requests forwarded by a TLS proxy such as Tailscale Serve. Returns None
+    (the SDK default) when no public URL adds anything.
+    """
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    extra = False
+    for url in public_urls:
+        if not url:
+            continue
+        parts = urlsplit(url)
+        if not parts.hostname or parts.hostname in ("127.0.0.1", "localhost", "::1"):
+            continue
+        hosts += [parts.netloc, f"{parts.hostname}:*"]
+        origins.append(f"{parts.scheme}://{parts.netloc}")
+        extra = True
+    if not extra and bind_host not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts, allowed_origins=origins)

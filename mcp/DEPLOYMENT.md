@@ -51,6 +51,44 @@ Apply a tailnet grant or ACL that permits only approved user or device
 identities to connect to the router on TCP 443. Tailnet authorization is an
 outer control; the router bearer token and `monika:read` scope remain required.
 
+## Google sign-in for the router
+
+Set `MONIKA_ROUTER_AUTH=google` to make the router its own OAuth 2.1
+authorization server that delegates sign-in to Google. MCP clients register
+dynamically (no per-client setup) and run the usual authorization-code + PKCE
+flow; the router sends the browser to Google, accepts only verified e-mails in
+`MONIKA_ALLOWED_EMAILS`, and then issues its own short-lived `monika:read`
+access tokens (1 h) and rotating refresh tokens (30 d). Google tokens stay on
+the router; instances keep their own bearer tokens, so no user token is ever
+passed through.
+
+1. In Google Cloud Console, create an OAuth client of type **Web application**
+   with the authorized redirect URI
+   `https://<router-host>/oauth/google/callback`, using the router's Tailscale
+   Serve hostname. The consent screen needs only the `openid` and `email` scopes.
+2. Store the client secret in a file only the service account can read.
+3. Run the router:
+
+```bash
+export MONIKA_ROUTER_AUTH=google
+export MONIKA_ROUTER_PUBLIC_URL=https://router.example-tailnet.ts.net/mcp
+export MONIKA_GOOGLE_CLIENT_ID=1234-abc.apps.googleusercontent.com
+export MONIKA_GOOGLE_CLIENT_SECRET_FILE=/etc/monika/google-client-secret
+export MONIKA_ALLOWED_EMAILS=me@example.com
+export MONIKA_MCP_INSTANCES=/etc/monika/instances.json
+monika-mcp-router
+tailscale serve --bg --https=443 http://127.0.0.1:8770
+```
+
+Registered clients and token digests (never raw tokens) are kept in
+`MONIKA_ROUTER_STATE` (default `~/.local/state/monika-router/oauth.json`,
+mode 0600) so a restart does not force a new sign-in.
+
+When a service binds to loopback behind a TLS proxy, its public URL
+(`MONIKA_ROUTER_PUBLIC_URL` or `MONIKA_MCP_PUBLIC_URL`) is added to the
+DNS-rebinding allowlist; without it the SDK rejects the proxied `Host` header
+with HTTP 421.
+
 ## Direct tailnet binding
 
 For a controlled environment with TLS supplied separately, the router can bind

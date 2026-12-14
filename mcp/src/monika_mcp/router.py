@@ -2,19 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx2
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
-from mcp.server.auth.settings import AuthSettings
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from pydantic import AnyHttpUrl
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, RedirectResponse, Response
 
 from mcp import Client
 
 from .auth import EnvironmentTokenVerifier
 from .config import Instance, instance_config
-from .network import resolve_bind_host
+from .google_oauth import CALLBACK_PATH, SCOPE, GoogleOAuthProvider, google_exchange
+from .network import resolve_bind_host, transport_security
+
+logger = logging.getLogger(__name__)
 
 
 async def call(instance: Instance, tool: str, arguments: dict) -> object:
@@ -33,18 +41,80 @@ async def call(instance: Instance, tool: str, arguments: dict) -> object:
             return [content.model_dump() for content in result.content]
 
 
+def _secret(name: str) -> str | None:
+    """Read NAME, or the file named by NAME_FILE (for systemd credentials)."""
+    path = os.environ.get(f"{name}_FILE")
+    if path:
+        return Path(path).read_text(encoding="utf-8").strip()
+    return os.environ.get(name)
+
+
+def google_provider(public_url: str) -> GoogleOAuthProvider:
+    client_id = os.environ.get("MONIKA_GOOGLE_CLIENT_ID")
+    client_secret = _secret("MONIKA_GOOGLE_CLIENT_SECRET")
+    emails = {e for e in os.environ.get("MONIKA_ALLOWED_EMAILS", "").split(",") if e.strip()}
+    if not client_id or not client_secret or not emails:
+        raise RuntimeError(
+            "Google auth needs MONIKA_GOOGLE_CLIENT_ID, MONIKA_GOOGLE_CLIENT_SECRET(_FILE) and MONIKA_ALLOWED_EMAILS"
+        )
+    parts = urlsplit(public_url)
+    state = os.environ.get("MONIKA_ROUTER_STATE")
+    return GoogleOAuthProvider(
+        base_url=f"{parts.scheme}://{parts.netloc}",
+        resource_url=public_url,
+        google_client_id=client_id,
+        allowed_emails=emails,
+        exchange=google_exchange(client_id, client_secret),
+        state_path=Path(state) if state else Path.home() / ".local" / "state" / "monika-router" / "oauth.json",
+    )
+
+
 def make_router(instances: list[Instance]) -> MCPServer:
     public_url = os.environ.get("MONIKA_ROUTER_PUBLIC_URL", "http://127.0.0.1:8770/mcp")
-    issuer = os.environ.get("MONIKA_MCP_ISSUER_URL")
-    if not issuer:
-        raise RuntimeError("MONIKA_MCP_ISSUER_URL is required")
-    router = MCPServer(
-        "MoniKa Router",
-        token_verifier=EnvironmentTokenVerifier(),
-        auth=AuthSettings(
-            issuer_url=AnyHttpUrl(issuer), resource_server_url=AnyHttpUrl(public_url), required_scopes=["monika:read"]
-        ),
-    )
+    mode = os.environ.get("MONIKA_ROUTER_AUTH", "tokens")
+    if mode == "google":
+        parts = urlsplit(public_url)
+        provider = google_provider(public_url)
+        router = MCPServer(
+            "MoniKa Router",
+            auth_server_provider=provider,
+            auth=AuthSettings(
+                issuer_url=AnyHttpUrl(f"{parts.scheme}://{parts.netloc}"),
+                resource_server_url=AnyHttpUrl(public_url),
+                validate_token_resource=True,
+                required_scopes=[SCOPE],
+                client_registration_options=ClientRegistrationOptions(
+                    enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]
+                ),
+                revocation_options=RevocationOptions(enabled=True),
+            ),
+        )
+
+        @router.custom_route(CALLBACK_PATH, methods=["GET"])
+        async def google_callback(request: Request) -> Response:
+            query = request.query_params
+            try:
+                url = await provider.complete_google_login(
+                    query.get("state", ""), query.get("code"), query.get("error")
+                )
+            except ValueError as exc:
+                logger.warning("Google sign-in failed: %s", exc)
+                return PlainTextResponse(f"Sign-in failed: {exc}", status_code=400)
+            return RedirectResponse(url, status_code=302)
+
+    elif mode == "tokens":
+        issuer = os.environ.get("MONIKA_MCP_ISSUER_URL")
+        if not issuer:
+            raise RuntimeError("MONIKA_MCP_ISSUER_URL is required")
+        router = MCPServer(
+            "MoniKa Router",
+            token_verifier=EnvironmentTokenVerifier(),
+            auth=AuthSettings(
+                issuer_url=AnyHttpUrl(issuer), resource_server_url=AnyHttpUrl(public_url), required_scopes=[SCOPE]
+            ),
+        )
+    else:
+        raise RuntimeError("MONIKA_ROUTER_AUTH must be 'tokens' or 'google'")
 
     @router.tool()
     async def unlocked_instances() -> list[dict]:
@@ -80,6 +150,7 @@ def main() -> None:
         transport="streamable-http",
         host=host,
         port=int(os.environ.get("MONIKA_ROUTER_PORT", "8770")),
+        transport_security=transport_security(host, os.environ.get("MONIKA_ROUTER_PUBLIC_URL")),
     )
 
 
