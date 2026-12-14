@@ -221,7 +221,7 @@ void App::scan_pid(DWORD pid) {
         FindClose(fh);
     }
     resident += Scanner::scan_process_entropy(pid, open, arm(" (entropy)"));
-    record_session_(pid, Scanner::inspect_session(pid, userDir_), resident > 0);
+    record_session_(pid, Scanner::inspect_session(pid, userDir_, true), resident > 0);
     LOGI("scan done: %d newly-armed", newly);
     refresh_armed_();
     schedule_session_check_(pid);
@@ -232,7 +232,12 @@ string App::record_session_(DWORD pid, SessionInfo session, bool residentKey) {
     // earlier confirmation for this same process still counts.
     if (session.state == "signed_in_candidate" && (residentKey || pid == confirmedPid_))
         session.state = "signed_in";
+    // A session check skips the Qt client's memory walk; while the session stays
+    // confirmed, keep the identity an earlier scan found for it.
+    if (session.state == "signed_in" && pid == confirmedPid_ && session.hashedTalkUserId.empty())
+        session.hashedTalkUserId = confirmedIdentity_;
     confirmedPid_ = session.state == "signed_in" ? pid : 0;
+    confirmedIdentity_ = confirmedPid_ ? session.hashedTalkUserId : string();
     cache_.put_session(session.state, profile_id_from_dir(userDir_), session.hashedTalkUserId);
     return session.state;
 }
@@ -243,7 +248,7 @@ void App::check_session_(DWORD pid) {
     string state;
     {
         std::lock_guard<std::mutex> lk(scanMu_);
-        state = record_session_(pid, Scanner::inspect_session(pid, userDir_), false);
+        state = record_session_(pid, Scanner::inspect_session(pid, userDir_, false), false);
     }
     // Signing back in reopens databases whose DEKs are already cached, so no file
     // event asks for a scan; run one to confirm the session with a resident key.

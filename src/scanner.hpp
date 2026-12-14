@@ -46,8 +46,9 @@ class Scanner {
     // Qt client by whether it holds the chat list DB open, the legacy client by
     // login-scene markers in memory (which also yield the cached self identity).
     // Identity can survive logout, so callers must disclose it only after
-    // confirming that the returned session is signed in.
-    static SessionInfo inspect_session(DWORD pid, const wstring& userDir);
+    // confirming that the returned session is signed in. Without `readIdentity`
+    // the Qt client skips the memory walk and returns no identity.
+    static SessionInfo inspect_session(DWORD pid, const wstring& userDir, bool readIdentity);
 };
 
 } // namespace kw

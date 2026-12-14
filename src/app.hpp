@@ -48,6 +48,7 @@ class App {
     std::atomic<int> armed_{0};
     std::mutex scanMu_;
     DWORD confirmedPid_ = 0; // pid whose session scan_pid confirmed signed_in; guarded by scanMu_
+    string confirmedIdentity_; // hashedTalkUserId recorded for confirmedPid_; guarded by scanMu_
     // Records and returns the session state from inspect_session; caller holds scanMu_.
     string record_session_(DWORD pid, SessionInfo session, bool residentKey);
     // Re-inspects the session alone: a logout changes no database, so no file event

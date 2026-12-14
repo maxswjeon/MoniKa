@@ -287,7 +287,7 @@ static wstring process_image(HANDLE hp) {
     return QueryFullProcessImageNameW(hp, 0, image, &length) ? wstring(image, length) : wstring();
 }
 
-SessionInfo Scanner::inspect_session(DWORD pid, const wstring& userDir) {
+SessionInfo Scanner::inspect_session(DWORD pid, const wstring& userDir, bool readIdentity) {
     SessionInfo info;
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hp)
@@ -295,11 +295,15 @@ SessionInfo Scanner::inspect_session(DWORD pid, const wstring& userDir) {
 
     // The Qt client's login-scene strings stay in memory while signed in, so they
     // cannot tell the states apart. It holds the chat list DB open only while signed in.
-    if (iends_with(process_image(hp), L"kakaotalkui.exe")) {
-        CloseHandle(hp);
+    const bool qt = iends_with(process_image(hp), L"kakaotalkui.exe");
+    if (qt) {
         if (auto open = process_holds_file(pid, userDir + L"\\chat_data\\chatListInfo.edb"))
             info.state = *open ? "signed_in_candidate" : "signed_out";
-        return info;
+        // Memory then only yields the identity, which only a signed-in session discloses.
+        if (!readIdentity || info.state != "signed_in_candidate") {
+            CloseHandle(hp);
+            return info;
+        }
     }
 
     const char* markers[] = {"S_LOGIN_100068", "login_img_line.png", "should_prevent_auto_login_once = no"};
@@ -322,6 +326,8 @@ SessionInfo Scanner::inspect_session(DWORD pid, const wstring& userDir) {
         });
     }
     CloseHandle(hp);
+    if (qt)
+        return info;
 
     bool loginScene = found[0] && found[1];
     if (loginScene && found[2])
