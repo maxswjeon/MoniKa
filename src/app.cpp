@@ -196,8 +196,10 @@ void App::scan_pid(DWORD pid) {
     };
     int resident = Scanner::scan_process(pid, oracle_, arm(""));
     // Fallback for clients without the legacy 0x88 codec anchor: test only DBs
-    // that are open right now (they have a -wal) and still lack a DEK.
+    // that are open right now (they have a -wal) and still lack a DEK, plus one
+    // cached DB while this process is unconfirmed so a resident key can confirm it.
     vector<std::pair<wstring, string>> open;
+    bool revalidate = pid != confirmedPid_;
     wstring chatDir = userDir_ + L"\\chat_data";
     WIN32_FIND_DATAW fd;
     HANDLE fh = FindFirstFileW((chatDir + L"\\*.edb-wal").c_str(), &fd);
@@ -206,15 +208,19 @@ void App::scan_pid(DWORD pid) {
             wstring wal = fd.cFileName;
             wstring edb = wal.substr(0, wal.size() - 4);
             string rel = "chat_data\\" + wide_to_utf8(edb);
-            if (!cache_.has_dek(rel))
+            bool cached = cache_.has_dek(rel);
+            if (!cached || revalidate) {
                 open.emplace_back(chatDir + L"\\" + edb, rel);
+                if (cached)
+                    revalidate = false;
+            }
         } while (FindNextFileW(fh, &fd));
         FindClose(fh);
     }
     resident += Scanner::scan_process_entropy(pid, open, arm(" (entropy)"));
     SessionInfo session = Scanner::inspect_session(pid);
-    // Once every open DB is armed, rescans find no resident key (cached DBs are skipped),
-    // so an earlier confirmation for this same process still counts.
+    // Once confirmed, rescans skip cached DBs and may find no resident key, so an
+    // earlier confirmation for this same process still counts.
     if (session.state == "signed_in_candidate" && (resident > 0 || pid == confirmedPid_))
         session.state = "signed_in";
     confirmedPid_ = session.state == "signed_in" ? pid : 0;
