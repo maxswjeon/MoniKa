@@ -1,5 +1,6 @@
 // scanner.cpp
 #include "scanner.hpp"
+#include <restartmanager.h>
 #include <set>
 #include <array>
 #include <algorithm>
@@ -7,6 +8,9 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include <optional>
+#pragma comment(lib, "rstrtmgr.lib")
+
 namespace kw {
 
 struct SecureKey32 {
@@ -251,11 +255,56 @@ static string json_hex_field(const uint8_t* data, size_t size, const char* field
     return string(reinterpret_cast<const char*>(begin), reinterpret_cast<const char*>(end));
 }
 
-SessionInfo Scanner::inspect_session(DWORD pid) {
+std::optional<bool> process_holds_file(DWORD pid, const wstring& path) {
+    DWORD session = 0;
+    WCHAR key[CCH_RM_SESSION_KEY + 1] = {};
+    DWORD rc = RmStartSession(&session, 0, key);
+    if (rc != ERROR_SUCCESS) {
+        LOGW("RmStartSession failed: %lu", rc);
+        return std::nullopt;
+    }
+    LPCWSTR files[] = {path.c_str()};
+    UINT needed = 0, count = 16;
+    RM_PROCESS_INFO info[16];
+    DWORD reasons = 0;
+    rc = RmRegisterResources(session, 1, files, 0, nullptr, 0, nullptr);
+    if (rc == ERROR_SUCCESS)
+        rc = RmGetList(session, &needed, &count, info, &reasons);
+    RmEndSession(session);
+    if (rc != ERROR_SUCCESS) {
+        LOGW("Restart Manager query failed: %lu", rc);
+        return std::nullopt;
+    }
+    for (UINT i = 0; i < count; ++i)
+        if (info[i].Process.dwProcessId == pid)
+            return true;
+    return false;
+}
+
+static wstring process_image(HANDLE hp) {
+    wchar_t image[MAX_PATH];
+    DWORD length = MAX_PATH;
+    return QueryFullProcessImageNameW(hp, 0, image, &length) ? wstring(image, length) : wstring();
+}
+
+SessionInfo Scanner::inspect_session(DWORD pid, const wstring& userDir, bool readIdentity) {
     SessionInfo info;
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hp)
         return info;
+
+    // The Qt client's login-scene strings stay in memory while signed in, so they
+    // cannot tell the states apart. It holds the chat list DB open only while signed in.
+    const bool qt = iends_with(process_image(hp), L"kakaotalkui.exe");
+    if (qt) {
+        if (auto open = process_holds_file(pid, userDir + L"\\chat_data\\chatListInfo.edb"))
+            info.state = *open ? "signed_in_candidate" : "signed_out";
+        // Memory then only yields the identity, which only a signed-in session discloses.
+        if (!readIdentity || info.state != "signed_in_candidate") {
+            CloseHandle(hp);
+            return info;
+        }
+    }
 
     const char* markers[] = {"S_LOGIN_100068", "login_img_line.png", "should_prevent_auto_login_once = no"};
     bool found[] = {false, false, false};
@@ -277,6 +326,8 @@ SessionInfo Scanner::inspect_session(DWORD pid) {
         });
     }
     CloseHandle(hp);
+    if (qt)
+        return info;
 
     bool loginScene = found[0] && found[1];
     if (loginScene && found[2])

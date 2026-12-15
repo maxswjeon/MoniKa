@@ -126,10 +126,29 @@ static void test_discover_user_dir() {
     remove_tree(base);
 }
 
+static void test_process_holds_file() {
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    wstring path = wstring(tmp) + L"monika-held-" + std::to_wstring(GetCurrentProcessId()) + L".edb";
+    DWORD self = GetCurrentProcessId();
+    CHECK(process_holds_file(self, path) == false); // missing file
+
+    // Same sharing mode SQLite uses, so this mirrors KakaoTalk holding a DB open.
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CHECK(process_holds_file(self, path) == true);
+    CHECK(process_holds_file(self + 4, path) == false); // held, but by another pid
+    CloseHandle(h);
+    CHECK(process_holds_file(self, path) == false);
+    DeleteFileW(path.c_str());
+}
+
 int main() {
     test_high_entropy32();
     test_is_kakao_image();
     test_discover_user_dir();
+    test_process_holds_file();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
