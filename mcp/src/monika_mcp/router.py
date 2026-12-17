@@ -13,6 +13,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
 from mcp.server.auth import routes as auth_routes
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
@@ -20,7 +21,7 @@ from starlette.responses import HTMLResponse, PlainTextResponse, RedirectRespons
 from mcp import Client
 
 from .auth import EnvironmentTokenVerifier
-from .config import Instance, instance_config
+from .config import LATEST, Instance, instance_config
 from .google_oauth import CALLBACK_PATH, CONSENT_PATH, SCOPE, Consent, GoogleOAuthProvider, google_exchange
 from .network import resolve_bind_host, serve
 
@@ -43,12 +44,18 @@ def _build_metadata_with_public_clients(*args, **kwargs):
 auth_routes.build_metadata = _build_metadata_with_public_clients
 
 
+PROBE_TIMEOUT = 5
+ROUTABLE = frozenset({"list_chatrooms", "read_chatroom", "check_new_messages", "instance_status"})
+
+
 async def call(instance: Instance, tool: str, arguments: dict) -> object:
     headers = {"Authorization": f"Bearer {instance.token}"}
     async with httpx2.AsyncClient(headers=headers, follow_redirects=True) as http:
         transport = streamable_http_client(instance.url, http_client=http)
         async with Client(transport) as client:
             result = await client.call_tool(tool, arguments)
+            if result.is_error:
+                raise ToolError(" ".join(c.text for c in result.content if c.type == "text") or f"{tool} failed")
             if result.structured_content is not None:
                 return result.structured_content
             if len(result.content) == 1 and result.content[0].type == "text":
@@ -57,6 +64,53 @@ async def call(instance: Instance, tool: str, arguments: dict) -> object:
                 except json.JSONDecodeError:
                     pass
             return [content.model_dump() for content in result.content]
+
+
+def describe(exc: BaseException) -> str:
+    """Name the failure that happened, not the task group the client library wrapped it in."""
+    if isinstance(exc, BaseExceptionGroup):
+        return "; ".join(describe(sub) for sub in exc.exceptions)
+    if isinstance(exc, ToolError):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}".rstrip(": ")
+
+
+def latest_change(rooms: object) -> int | None:
+    """When MoniKa last saw this instance's chat databases change (Unix seconds)."""
+    if isinstance(rooms, dict):
+        rooms = rooms.get("result")
+    changes = [r["last_change"] for r in rooms or [] if isinstance(r, dict) and isinstance(r.get("last_change"), int)]
+    return max(changes, default=None)
+
+
+async def probe(item: Instance) -> dict:
+    """Status and data freshness of one instance. Never raises: one unreachable instance must
+    not fail the others, so the cause is kept in the result and the log instead."""
+
+    async def fetch() -> tuple[object, object]:
+        return await call(item, "instance_status", {}), await call(item, "list_chatrooms", {})
+
+    try:
+        status, rooms = await asyncio.wait_for(fetch(), timeout=PROBE_TIMEOUT)
+    except Exception as exc:
+        error = describe(exc)
+        logger.warning("instance %s is unreachable: %s", item.name, error)
+        return {"name": item.name, "reachable": False, "status": None, "error": error}
+    return {"name": item.name, "reachable": True, "status": status, "latest_change": latest_change(rooms)}
+
+
+def pick_latest(probes: list[dict]) -> dict:
+    """The reachable, unlocked instance whose chat data changed most recently.
+
+    Only the signed-in KakaoTalk client keeps receiving messages, so its data is the newest;
+    comparing data age rather than the reported session also holds up when that report is
+    stale. Ties prefer a signed-in session, then configuration order.
+    """
+    candidates = [p for p in probes if p["reachable"] and isinstance(p["status"], dict) and p["status"].get("unlocked")]
+    if not candidates:
+        reasons = "; ".join(f"{p['name']}: {p.get('error') or 'no readable chatroom'}" for p in probes)
+        raise ToolError(f"no reachable unlocked instance ({reasons or 'none configured'})")
+    return max(candidates, key=lambda p: (p["latest_change"] or 0, p["status"].get("session") == "signed_in"))
 
 
 def _secret(name: str) -> str | None:
@@ -173,31 +227,38 @@ def make_router(instances: list[Instance]) -> MCPServer:
 
     @router.tool()
     async def unlocked_instances() -> list[dict]:
-        """Ask all configured MoniKa instances which are reachable and unlocked."""
+        """Ask all configured MoniKa instances which are reachable and unlocked.
 
-        async def probe(item: Instance) -> dict:
-            # One unreachable instance must not fail the whole listing, so report it as
-            # unreachable, but keep the cause in the response and the log.
-            try:
-                status = await asyncio.wait_for(call(item, "instance_status", {}), timeout=5)
-                return {"name": item.name, "reachable": True, "status": status}
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}".rstrip(": ")
-                logger.warning("instance %s is unreachable: %s", item.name, error)
-                return {"name": item.name, "reachable": False, "status": None, "error": error}
-
-        return await asyncio.gather(*(probe(item) for item in instances))
+        `latest_change` is when each instance's chat data last changed (Unix seconds); only
+        the signed-in KakaoTalk client keeps receiving messages.
+        """
+        return list(await asyncio.gather(*(probe(item) for item in instances)))
 
     @router.tool()
     async def route(instance: str, tool: str, arguments: dict) -> object:
-        """Route an allowed read operation to one named MoniKa instance."""
-        allowed = {"list_chatrooms", "read_chatroom", "check_new_messages", "instance_status"}
-        if tool not in allowed:
-            raise ValueError("tool is not routable")
+        """Route an allowed read operation to one MoniKa instance.
+
+        `instance` is a configured instance name, or "latest" for the reachable unlocked
+        instance whose chat data changed most recently. With "latest" the reply is
+        {"instance": name, "latest_change": unix_seconds, "result": tool_result}; pass that name
+        on follow-up calls to stay on the same instance.
+        """
+        if tool not in ROUTABLE:
+            raise ToolError(f"tool {tool!r} is not routable")
+        chosen = None
+        if instance == LATEST:
+            chosen = pick_latest(list(await asyncio.gather(*(probe(item) for item in instances))))
+            instance = chosen["name"]
         target = next((item for item in instances if item.name == instance), None)
         if target is None:
-            raise ValueError("unknown instance")
-        return await call(target, tool, arguments)
+            raise ToolError(f"unknown instance {instance!r}")
+        try:
+            result = await call(target, tool, arguments)
+        except Exception as exc:
+            raise ToolError(f"{target.name}: {describe(exc)}") from exc
+        if chosen is None:
+            return result
+        return {"instance": target.name, "latest_change": chosen["latest_change"], "result": result}
 
     return router
 

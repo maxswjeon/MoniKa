@@ -146,4 +146,6 @@ auditing are required.
 - Back up configuration, but never copy dumps, DEKs, or live database material
   to the router host.
 - Verify `unlocked_instances` before routing a request, and treat unreachable or
-  locked instances as unavailable rather than retrying indefinitely.
+  locked instances as unavailable rather than retrying indefinitely. Callers that
+  only need current data can route to `instance="latest"`, which does this check
+  and picks the instance whose chat data changed most recently.

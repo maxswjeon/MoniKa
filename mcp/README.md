@@ -3,7 +3,7 @@
 This directory provides two authenticated Streamable HTTP MCP services:
 
 - `monika-mcp`: lists chatroom databases, reports session/account and DEK availability, reads bounded decrypted message rows, and checks for messages after a Unix timestamp.
-- `monika-mcp-router`: concurrently probes several instances and routes an allow-listed read tool to a named instance.
+- `monika-mcp-router`: concurrently probes several instances and routes an allow-listed read tool to a named instance, or with `instance="latest"` to the reachable unlocked instance whose chat data changed most recently. KakaoTalk keeps only one PC signed in, so that is the instance still receiving messages; the reply names the instance it used.
 
 Raw DEKs never appear in MCP responses. Both services require the `monika:read` bearer-token scope. They bind to loopback by default; use a TLS reverse proxy for remote access. Plain HTTP instance URLs are rejected except on loopback.
 

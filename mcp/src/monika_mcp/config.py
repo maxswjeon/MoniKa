@@ -5,6 +5,9 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# Router pseudo-instance meaning "the instance with the newest chat data"; not a valid name.
+LATEST = "latest"
+
 
 @dataclass(frozen=True)
 class Instance:
@@ -27,6 +30,8 @@ def instance_config() -> list[Instance]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     result = []
     for item in data.get("instances", []):
+        if item["name"] == LATEST:
+            raise ValueError(f"instance name {LATEST!r} is reserved by the router")
         url = str(item["url"]).rstrip("/")
         if (
             not url.startswith("https://")
