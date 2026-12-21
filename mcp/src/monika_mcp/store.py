@@ -99,15 +99,15 @@ def json_nodes(value: Any) -> Iterator[Any]:
             yield from json_nodes(child)
 
 
-def attachment_text(raw: Any, body: str) -> str:
-    """Up to 120 characters of attachment text that the message body does not already show."""
+def attachment_text(raw: Any, body: str = "") -> str:
+    """The text values of an attachment that the message body does not already show."""
     if not raw:
         return ""
     try:
         values = (v for v in json_nodes(json.loads(raw)) if isinstance(v, str) and v and v not in body)
-        return " ".join(dict.fromkeys(values))[:120]
+        return " ".join(dict.fromkeys(values))
     except (TypeError, ValueError, RecursionError):
-        return raw[:120] if isinstance(raw, str) and raw not in body else ""
+        return raw if isinstance(raw, str) and raw not in body else ""
 
 
 class MonikaStore:
@@ -314,7 +314,7 @@ class MonikaStore:
                 body, attachment = db.execute(
                     f"SELECT message, attachment FROM {messages} ORDER BY sent DESC, seq DESC LIMIT 1"
                 ).fetchone()
-                row["preview"] = (body or attachment_text(attachment, ""))[:60]
+                row["preview"] = (body or attachment_text(attachment))[:60]
             return row
 
         rows, unreadable = self._scan(directory, activity)
@@ -356,12 +356,14 @@ class MonikaStore:
         limit = max(1, min(limit, 500))
         words = text.split()
         # Types 71, 72 and 100 keep their text in the attachment.
-        where = "sent > ?" + " AND (instr(message, ?) OR (type IN (71, 72, 100) AND instr(attachment, ?)))" * len(words)
+        has_word = " AND (instr(message, ?) OR (type IN (71, 72, 100) AND instr(attachment_text(attachment), ?)))"
+        where = "sent > ?" + has_word * len(words)
         params = [after, *(word for word in words for _ in range(2))]
         directory = self._directory()
         found: list[tuple[tuple[int, str, int], dict[str, Any]]] = []
 
         def matches(db, room, messages):
+            db.create_function("attachment_text", 1, attachment_text)
             source = f"FROM {messages} WHERE {where}"
             count, last = db.execute(f"SELECT COUNT(*), MAX(sent) {source}", params).fetchone()
             if not count:
@@ -377,7 +379,7 @@ class MonikaStore:
                 item = {"time": sent, "room_id": room, "author_id": author, "type": kind, "message": body or ""}
                 if author is not None and author == directory.me:
                     item["me"] = True
-                extra = attachment_text(raw, body or "")
+                extra = attachment_text(raw, body or "")[:120]
                 if extra:
                     item["attachment"] = extra
                 found.append(((sent, room, seq), item))

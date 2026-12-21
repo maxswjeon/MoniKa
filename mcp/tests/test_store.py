@@ -173,7 +173,7 @@ def directory(tmp_path):
         (1,8,0,1,'{{"members":[{{"userId":8,"nickName":"Guest"}},{{"userId":7,"nickName":"Gone"}}]}}',NULL),
         (2,9,1,{3 if i == 1 else 2},'abc %_ def','{{"name":"report.pdf"}}'),
         (3,8,71,{3 if i == 1 else 2},'abc','{{"text":"def"}}'),
-        (4,8,72,{3 if i == 1 else 2},'','{{"text":"def"}}'),
+        (4,8,72,{3 if i == 1 else 2},'','{{"text":"\\u0064ef"}}'),
         (5,8,100,{3 if i == 1 else 2},'','{{"text":"def"}}'),
         (6,8,16384,3,'abc def',NULL),
         (7,8,1,4,'{"x" * 70}',NULL);
@@ -214,10 +214,12 @@ def test_find_rooms(directory):
 
 
 def test_preview_skips_deleted_messages_and_reads_templates(directory):
-    script = "INSERT INTO chatLogs VALUES(8,8,71,6,'','{\"text\":\"notice\"}'),(9,8,16385,7,'Y2lwaGVy',NULL);"
+    text = "notice " + "a" * 150
+    script = f"INSERT INTO chatLogs VALUES(8,8,71,6,'','{json.dumps({'text': text})}'),(9,8,16385,7,'Y2lwaGVy',NULL);"
     edit(directory, "chatLogs_12345678901234567", script)
     (room,) = directory.find_rooms(after=5)["rooms"]
-    assert room == dict(id="12345678901234567", name=None, type=None, last=6, new=1, preview="notice")
+    assert room == dict(id="12345678901234567", name=None, type=None, last=6, new=1, preview=text[:60])
+    assert directory.search_messages("notice", 5)["messages"][0]["attachment"] == text[:120]
 
 
 def test_a_failing_room_adds_no_messages(directory):
@@ -258,6 +260,7 @@ def test_search(directory):
     assert rows == directory.search_messages("abc def", 1)["messages"]
     assert [m["time"] for m in rows] == [2] * 8 + [3] * 2
     assert len(directory.search_messages("%_", 1)["messages"]) == 5
+    assert directory.search_messages("text", 1)["messages"] == []
     rid = "12345678901234567"
     assert [m["type"] for m in directory.search_messages("def", 1, rid)["messages"]] == [1, 71, 72, 100]
     assert len(directory.search_messages("", 1, rid)["messages"]) == 5
@@ -308,6 +311,6 @@ def test_partial_metadata_and_ambiguous_identity(directory):
     result = directory.search_messages("abc", 0, "2")
     assert result["rooms"][0]["name"] == "Group"
     assert all("me" not in m for m in result["messages"])
-    assert attachment_text(json.dumps({"reply": "body", "name": "a" * 150}), "body") == "a" * 120
+    assert attachment_text(json.dumps({"reply": "body", "name": "a"}), "body") == "a"
     with pytest.raises(ValueError, match="invalid cursor"):
         directory.search_messages("", 0, cursor="bad")
