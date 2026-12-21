@@ -162,6 +162,7 @@ async def test_route_rejects_unknown_instance_and_tool_with_a_reason(upstream):
 
     error, text = await call_router("route", {"instance": "desktop", "tool": "send_message", "arguments": {}})
     assert error and "'send_message' is not routable" in text
+    assert all(name in text for name in router_module.ROUTABLE)
 
 
 @pytest.mark.anyio
@@ -186,3 +187,33 @@ def test_latest_is_a_reserved_instance_name(tmp_path, monkeypatch):
     monkeypatch.setenv("MONIKA_MCP_INSTANCES", str(path))
     with pytest.raises(ValueError, match="reserved"):
         config.instance_config()
+
+
+@pytest.mark.anyio
+async def test_compact_search(upstream):
+    table, _ = upstream
+    async with Client(router_module.make_router([DESKTOP])) as client:
+        for tool in ("find_rooms", "search_messages"):
+            data = {"rooms": [{"id": "12345678901234567", "name": "한글"}]}
+            table["desktop", tool] = data
+            result = await client.call_tool("route", {"instance": "desktop", "tool": tool, "arguments": {}})
+            assert result.content[0].text == json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+@pytest.mark.anyio
+async def test_slow_call(monkeypatch):
+    from mcp.server import MCPServer
+
+    server = MCPServer("slow")
+
+    @server.tool()
+    async def find_rooms() -> dict:
+        await asyncio.sleep(5.1)
+        return {"rooms": []}
+
+    def transport(url, http_client):
+        assert http_client.timeout.read == 30
+        return server
+
+    monkeypatch.setattr(router_module, "streamable_http_client", transport)
+    assert await router_module.call(DESKTOP, "find_rooms", {}) == {"rooms": []}

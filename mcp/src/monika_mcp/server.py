@@ -2,16 +2,29 @@ from __future__ import annotations
 
 import os
 from dataclasses import asdict
+from functools import wraps
 from pathlib import Path
 
 from mcp.server import MCPServer
 from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyHttpUrl
 
 from .auth import EnvironmentTokenVerifier
 from .config import local_app_data
 from .network import serve
-from .store import MonikaStore
+from .store import MonikaStore, StoreError
+
+
+def store_errors(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except StoreError as exc:
+            raise ToolError(str(exc)) from None
+
+    return wrapped
 
 
 def make_server(store: MonikaStore) -> MCPServer:
@@ -30,21 +43,37 @@ def make_server(store: MonikaStore) -> MCPServer:
     )
 
     @server.tool()
+    @store_errors
     def list_chatrooms() -> list[dict]:
         """List local chatroom databases and whether MoniKa has their DEK."""
         return [asdict(room) for room in store.rooms()]
 
     @server.tool()
+    @store_errors
     def read_chatroom(room_id: str, after: int = 0, limit: int = 100) -> list[dict]:
         """Read up to 500 decrypted message rows newer than a Unix timestamp."""
         return store.messages_after(room_id, after, limit)
 
     @server.tool()
+    @store_errors
     def check_new_messages(room_id: str, after: int) -> dict:
         """Check decrypted message rows for messages newer than a Unix timestamp."""
         return store.has_new_messages(room_id, after)
 
     @server.tool()
+    @store_errors
+    def find_rooms(query: str = "", after: int = 0) -> dict:
+        """Find rooms by name or nickname, optionally active after Unix seconds. Unnamed rooms include previews."""
+        return store.find_rooms(query, after)
+
+    @server.tool()
+    @store_errors
+    def search_messages(text: str, after: int, room_id: str | None = None, limit: int = 100, cursor: str = "") -> dict:
+        """Match all words after Unix seconds, oldest first. Empty text reads all. Repeat with cursor for more."""
+        return store.search_messages(text, after, room_id, limit, cursor)
+
+    @server.tool()
+    @store_errors
     def instance_status() -> dict:
         """Report session, disclosed signed-in account identity, and unlocked rooms."""
         return asdict(store.status())
