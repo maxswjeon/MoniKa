@@ -11,7 +11,7 @@ Both services support the following read tools (use `route` on the router). Time
 - `search_messages(text, after, room_id=None, limit=100, cursor="")` matches every whitespace-separated word literally, including notification template text. Empty text reads all messages after the cutoff. Repeat with the returned cursor for the next page (up to 500 messages). Room totals cover all matches.
 - `list_chatrooms()`, `check_new_messages(room_id, after)`, and `read_chatroom(room_id, after=0, limit=100)` provide the database listing, activity check, and raw rows.
 
-`search_messages` returns message bodies and attachment excerpts, and `find_rooms` returns 60-character message previews for unnamed rooms. Both report the number of unreadable rooms.
+`search_messages` returns message bodies and attachment excerpts, and `find_rooms` returns 60-character message previews for unnamed rooms. Both leave out deleted messages and report the number of unreadable rooms.
 
 Raw DEKs never appear in MCP responses. Both services require the `monika:read` bearer-token scope. They bind to loopback by default; use a TLS reverse proxy for remote access. Plain HTTP instance URLs are rejected except on loopback.
 

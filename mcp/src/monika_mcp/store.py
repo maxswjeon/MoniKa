@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -62,14 +62,29 @@ class Directory:
     types: dict[str, str | None]
     members: dict[str, set[str]]
     me: str | None
-    nicknames: dict[str, str] = field(default_factory=dict)
+    nicknames: dict[str, tuple[int, str]] = field(default_factory=dict)
+
+    def learn(self, notices: Iterable[tuple[int, str]]) -> None:
+        """Keep each participant's latest nickname from (time, body) of join and leave notices."""
+        for sent, raw in notices:
+            try:
+                for node in json_nodes(json.loads(raw)):
+                    if isinstance(node, dict) and "userId" in node and isinstance(node.get("nickName"), str):
+                        user = str(node["userId"])
+                        self.nicknames[user] = max(self.nicknames.get(user, (0, "")), (sent, node["nickName"]))
+            except (TypeError, ValueError, RecursionError):
+                continue  # not every notice is JSON
 
     def aliases(self, room: str) -> list[str]:
         others = sorted(self.members.get(room, set()) - {self.me})
-        return [self.nicknames[user] for user in others if self.nicknames.get(user)]
+        return [nickname for user in others if (nickname := self.nicknames.get(user, (0, ""))[1])]
 
     def name(self, room: str) -> str | None:
-        return self.titles.get(room) or ", ".join(self.aliases(room)) or None
+        if self.titles.get(room):
+            return self.titles[room]
+        aliases = self.aliases(room)
+        rest = f" +{len(aliases) - 5}" if len(aliases) > 5 else ""
+        return ", ".join(aliases[:5]) + rest or None
 
 
 def room_path(room_id: str) -> str:
@@ -93,19 +108,6 @@ def attachment_text(raw: Any, body: str) -> str:
         return " ".join(dict.fromkeys(values))[:120]
     except (TypeError, ValueError, RecursionError):
         return raw[:120] if isinstance(raw, str) and raw not in body else ""
-
-
-def joined_nicknames(db: Any, table: str, time_col: str) -> dict[str, str]:
-    """Latest nickname per user ID, from the join and leave notices (type 0)."""
-    names = {}
-    for (raw,) in db.execute(f'SELECT message FROM "{table}" WHERE type = 0 ORDER BY "{time_col}"'):
-        try:
-            for node in json_nodes(json.loads(raw)):
-                if isinstance(node, dict) and "userId" in node and isinstance(node.get("nickName"), str):
-                    names[str(node["userId"])] = node["nickName"]
-        except (TypeError, ValueError, RecursionError):
-            continue  # not every notice is JSON
-    return names
 
 
 class MonikaStore:
@@ -253,52 +255,66 @@ class MonikaStore:
                 members.setdefault(room, set()).add(str(partner))
         return Directory(titles, types, members, me)
 
+    def _messages(self, db: Any) -> str:
+        """A subquery that gives every supported message table the same columns and leaves out deleted messages."""
+        table, time_col, id_col = self._message_layout(db)
+        present = {r[1] for r in db.execute(f'PRAGMA table_info("{table}")')}
+
+        def column(*names: str, default: str = "NULL") -> str:
+            return next((name for name in names if name in present), default)
+
+        if "message" not in present:
+            raise StoreError("no message text column found")
+        kind = column("type", default="1")
+        # Deleted messages have type 16384 and up and hold only ciphertext.
+        return (
+            f'(SELECT "{time_col}" AS sent, {id_col or "rowid"} AS seq, {column("authorId", "author_id")} AS author, '
+            f"{kind} AS type, CAST(message AS TEXT) AS message, {column('attachment', 'attachement')} AS attachment "
+            f'FROM "{table}" WHERE {kind} < 16384)'
+        )
+
     def _scan(self, directory: Directory, read: Callable[..., dict | None], path: str | None = None):
         """Run `read` on every chat-log database (or only `path`), collecting nicknames into `directory`.
 
         Returns the rows `read` produced and the IDs of rooms that could not be read.
         """
         rows, unreadable = [], []
-        for room in self.rooms():
-            match = ROOM_FILE.fullmatch(room.id)
-            if not match or path not in (None, room.id):
-                continue
+        rooms = [room for room in self.rooms() if ROOM_FILE.fullmatch(room.id) and path in (None, room.id)]
+        if path and not rooms:
+            raise InvalidArgument("unknown room_id")
+        for room in rooms:
+            number = ROOM_FILE.fullmatch(room.id)[1]
             if not room.available:
-                unreadable.append(match[1])
+                unreadable.append(number)
                 continue
             try:
                 with closing(self._room_db(room.id)) as db:
-                    table, time_col, _ = self._message_layout(db)
-                    columns = {r[1] for r in db.execute(f'PRAGMA table_info("{table}")')}
-                    if directory.members and {"type", "message"} <= columns:
-                        directory.nicknames.update(joined_nicknames(db, table, time_col))
-                    row = read(db, match[1], table, time_col, columns)
+                    messages = self._messages(db)
+                    directory.learn(db.execute(f"SELECT sent, message FROM {messages} WHERE type = 0"))
+                    row = read(db, number, messages)
             except READ_ERRORS as exc:
                 logger.warning("a chatroom is unreadable: %s", type(exc).__name__)
-                unreadable.append(match[1])
+                unreadable.append(number)
                 continue
             if row:
-                rows.append({"id": match[1], "name": None, **row})
+                rows.append({"id": number, "name": None, **row})
         return rows, unreadable
 
     def find_rooms(self, query: str = "", after: int = 0) -> dict[str, Any]:
         directory = self._directory()
 
-        def activity(db, room, table, time_col, columns):
-            count, last = db.execute(
-                f'SELECT COUNT(*), MAX("{time_col}") FROM "{table}" WHERE "{time_col}" > ?', (after,)
-            ).fetchone()
+        def activity(db, room, messages):
+            count, last = db.execute(f"SELECT COUNT(*), MAX(sent) FROM {messages} WHERE sent > ?", (after,)).fetchone()
             if after and not count:
                 return None
             row = {"type": directory.types.get(room), "last": last}
             if after:
                 row["new"] = count
-            if count and "message" in columns and not directory.titles.get(room):
-                latest = db.execute(
-                    f'SELECT substr(message, 1, 60) FROM "{table}" WHERE "{time_col}" = ? ORDER BY rowid DESC LIMIT 1',
-                    (last,),
+            if count and not directory.titles.get(room):
+                body, attachment = db.execute(
+                    f"SELECT message, attachment FROM {messages} ORDER BY sent DESC, seq DESC LIMIT 1"
                 ).fetchone()
-                row["preview"] = latest[0] or ""
+                row["preview"] = (body or attachment_text(attachment, ""))[:60]
             return row
 
         rows, unreadable = self._scan(directory, activity)
@@ -339,34 +355,27 @@ class MonikaStore:
             start = (int(match[1]), match[2], int(match[3]))
         limit = max(1, min(limit, 500))
         words = text.split()
+        # Types 71, 72 and 100 keep their text in the attachment.
+        where = "sent > ?" + " AND (instr(message, ?) OR (type IN (71, 72, 100) AND instr(attachment, ?)))" * len(words)
+        params = [after, *(word for word in words for _ in range(2))]
         directory = self._directory()
         found: list[tuple[tuple[int, str, int], dict[str, Any]]] = []
 
-        def matches(db, room, table, time_col, columns):
-            author = next((c for c in ("authorId", "author_id") if c in columns), "NULL")
-            kind = "type" if "type" in columns else "1"
-            attachment = next((c for c in ("attachment", "attachement") if c in columns), "NULL")
-            # Deleted messages have type 16384 and up; types 71, 72 and 100 keep their text in the attachment.
-            where = f'"{time_col}" > ? AND {kind} < 16384'
-            where += f" AND (instr(message, ?) OR ({kind} IN (71, 72, 100) AND instr({attachment}, ?)))" * len(words)
-            params = [after, *(word for word in words for _ in range(2))]
-            source = f'FROM "{table}" WHERE {where}'
-            count, last = db.execute(f'SELECT COUNT(*), MAX("{time_col}") {source}', params).fetchone()
+        def matches(db, room, messages):
+            source = f"FROM {messages} WHERE {where}"
+            count, last = db.execute(f"SELECT COUNT(*), MAX(sent) {source}", params).fetchone()
             if not count:
                 return None
             # The cursor narrows the page only, so room totals stay complete on every page.
-            if start:
-                source += f' AND ("{time_col}", ?, rowid) > (?, ?, ?)'
-                params += [room, *start]
+            source += " AND (sent, ?, seq) > (?, ?, ?)" if start else ""
             page = db.execute(
-                f'SELECT "{time_col}", rowid, {author}, {kind}, message, {attachment} {source} '
-                f'ORDER BY "{time_col}", rowid LIMIT ?',
-                [*params, limit + 1],
-            )
-            for sent, seq, user, message_type, body, raw in page.fetchall():
-                user = None if user is None else str(user)
-                item = {"time": sent, "room_id": room, "author_id": user, "type": message_type, "message": body or ""}
-                if user is not None and user == directory.me:
+                f"SELECT sent, seq, author, type, message, attachment {source} ORDER BY sent, seq LIMIT ?",
+                [*params, *([room, *start] if start else []), limit + 1],
+            ).fetchall()  # fail before adding anything from this room
+            for sent, seq, author, kind, body, raw in page:
+                author = None if author is None else str(author)
+                item = {"time": sent, "room_id": room, "author_id": author, "type": kind, "message": body or ""}
+                if author is not None and author == directory.me:
                     item["me"] = True
                 extra = attachment_text(raw, body or "")
                 if extra:
