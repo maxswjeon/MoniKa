@@ -71,7 +71,8 @@ class Directory:
                 for node in json_nodes(json.loads(raw)):
                     if isinstance(node, dict) and "userId" in node and isinstance(node.get("nickName"), str):
                         user = str(node["userId"])
-                        self.nicknames[user] = max(self.nicknames.get(user, (0, "")), (sent, node["nickName"]))
+                        nickname = encodable(node["nickName"])
+                        self.nicknames[user] = max(self.nicknames.get(user, (0, "")), (sent, nickname))
             except (TypeError, ValueError, RecursionError):
                 continue  # not every notice is JSON
 
@@ -92,6 +93,11 @@ def room_path(room_id: str) -> str:
     return f"{CHAT_PREFIX}chatLogs_{room_id}.edb" if re.fullmatch("[0-9]+", room_id) else room_id
 
 
+def encodable(text: str) -> str:
+    """Replace half surrogate pairs: JSON can escape them, but neither SQLite nor the reply can encode them."""
+    return text.encode("utf-8", "replace").decode()
+
+
 def json_nodes(value: Any) -> Iterator[Any]:
     yield value
     if isinstance(value, (dict, list)):
@@ -105,7 +111,7 @@ def attachment_text(raw: Any, body: str = "") -> str:
         return ""
     try:
         values = (v for v in json_nodes(json.loads(raw)) if isinstance(v, str) and v and v not in body)
-        return " ".join(dict.fromkeys(values))
+        return encodable(" ".join(dict.fromkeys(values)))
     except (TypeError, ValueError, RecursionError):
         return raw if isinstance(raw, str) and raw not in body else ""
 

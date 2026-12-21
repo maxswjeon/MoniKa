@@ -222,6 +222,16 @@ def test_preview_skips_deleted_messages_and_reads_templates(directory):
     assert directory.search_messages("notice", 5)["messages"][0]["attachment"] == text[:120]
 
 
+def test_half_a_surrogate_pair_does_not_break_a_room_or_the_reply(directory):
+    notice = '{"members":[{"userId":8,"nickName":"\\ud800 Guest"}]}'
+    rows = f"""(8,8,71,6,'','{{"text":"\\ud800 notice"}}'),(9,8,0,7,'{notice}',NULL)"""
+    edit(directory, "chatLogs_4", f"INSERT INTO chatLogs VALUES{rows};")
+    found = directory.search_messages("notice", 5)
+    assert [m["attachment"] for m in found["messages"]] == ["? notice"]
+    assert found["rooms"][0]["name"] == "? Guest"
+    json.dumps([found, directory.find_rooms()], ensure_ascii=False).encode()
+
+
 def test_a_failing_room_adds_no_messages(directory):
     rows = "".join(f"(8,8,1,{5 + i},{body},NULL)," for i, body in enumerate(["'fine'", "CAST(x'ff' AS TEXT)"]))
     edit(directory, "chatLogs_2", f"INSERT INTO chatLogs VALUES{rows[:-1]};")
