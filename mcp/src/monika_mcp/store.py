@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import sqlite3
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -248,9 +249,11 @@ class MonikaStore:
         for chat, user, active in rows("chatMembers", ["chatId", "userId"], ["isActive"]):
             if active != 0:
                 members.setdefault(str(chat), set()).add(str(user))
-        # The account owner is the one participant every room has in common.
-        common = set.intersection(*members.values()) if members else set()
-        me = common.pop() if len(common) == 1 else None
+        # The account owner is in the most rooms, but an open chat may list a separate profile instead.
+        rooms_of = Counter(user for users in members.values() for user in users)
+        most = max(rooms_of.values(), default=0)
+        owners = [user for user, count in rooms_of.items() if count == most and count * 2 > len(members)]
+        me = owners[0] if len(owners) == 1 else None
         types = {}
         optional = ["type", "chatRoomTitle", "linkId", "directChatMemberId"]
         for chat, kind, title, link, partner in rows("chatRoomList", ["chatId"], optional):

@@ -160,7 +160,7 @@ def directory(tmp_path):
     CREATE TABLE chatMetas(chatId,type,content);
     INSERT INTO chatMetas VALUES(1,3,'Ignored'),(2,3,'Group');
     CREATE TABLE chatMembers(chatId,userId,isActive);
-    INSERT INTO chatMembers VALUES(1,9,1),(1,8,1),(1,7,0),(2,9,1),(4,9,1),(5,9,1),(5,8,1),(6,9,1),(6,8,1);
+    INSERT INTO chatMembers VALUES(1,9,1),(1,8,1),(1,7,0),(2,9,1),(3,5,1),(4,9,1),(5,9,1),(5,8,1),(6,9,1),(6,8,1);
     """,
     )
     create("openLinkListInfo", "CREATE TABLE openLinkList(linkId,linkName); INSERT INTO openLinkList VALUES(7,'Open');")
