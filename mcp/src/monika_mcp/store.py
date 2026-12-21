@@ -303,11 +303,11 @@ class MonikaStore:
 
         rows, unreadable = self._scan(directory, activity)
         wanted = query.casefold()
-        rows += [
-            {"id": room, "name": None, "type": directory.types.get(room), "last": None, "readable": False}
-            for room in unreadable
-            if wanted and wanted in (directory.titles.get(room) or "").casefold()
-        ]
+        if query:
+            rows += [
+                {"id": room, "name": None, "type": directory.types.get(room), "last": None, "readable": False}
+                for room in unreadable
+            ]
         rooms = []
         unnamed = 0
         for row in rows:
@@ -315,7 +315,7 @@ class MonikaStore:
             if row["name"]:
                 row.pop("preview", None)
             else:
-                unnamed += 1
+                unnamed += row.get("readable", True)
             names = [row["name"] or "", *directory.aliases(row["id"])]
             if any(wanted in name.casefold() for name in names):
                 rooms.append(row)

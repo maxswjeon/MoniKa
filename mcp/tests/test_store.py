@@ -156,15 +156,15 @@ def directory(tmp_path):
         """
     CREATE TABLE chatRoomList(chatId, type, chatRoomTitle, linkId);
     INSERT INTO chatRoomList VALUES(1,'MultiChat','First',7),(2,'MultiChat','',7),(3,'OpenChat','',7),
-    (4,'DirectChat','',NULL),(6,'MultiChat','Locked',NULL);
+    (4,'DirectChat','',NULL),(5,'DirectChat','',NULL),(6,'MultiChat','Locked',NULL);
     CREATE TABLE chatMetas(chatId,type,content);
     INSERT INTO chatMetas VALUES(1,3,'Ignored'),(2,3,'Group');
     CREATE TABLE chatMembers(chatId,userId,isActive);
-    INSERT INTO chatMembers VALUES(1,9,1),(1,8,1),(2,9,1),(4,9,1),(4,8,1);
+    INSERT INTO chatMembers VALUES(1,9,1),(1,8,1),(2,9,1),(4,9,1),(4,8,1),(5,9,1),(5,8,1),(6,9,1),(6,8,1);
     """,
     )
     create("openLinkListInfo", "CREATE TABLE openLinkList(linkId,linkName); INSERT INTO openLinkList VALUES(7,'Open');")
-    for i in (1, 2, 3, 4, 12345678901234567, 6):
+    for i in (1, 2, 3, 4, 12345678901234567, 5, 6):
         create(
             f"chatLogs_{i}",
             """
@@ -180,7 +180,7 @@ def directory(tmp_path):
             + "x" * 70
             + """',NULL);
         """,
-            bad=i == 6,
+            bad=i in (5, 6),
         )
     keys.close()
     return MonikaStore(tmp_path / "cache.db", tmp_path)
@@ -188,7 +188,7 @@ def directory(tmp_path):
 
 def test_find_rooms(directory):
     result = directory.find_rooms(after=1)
-    assert result["unreadable"] == 1
+    assert result["unreadable"] == 2
     assert [r["name"] for r in result["rooms"]] == ["First", None, "Group", "Open", "Guest"]
     assert result["rooms"][1]["preview"] == "x" * 60
     assert result["rooms"][0] == dict(id="1", name="First", type="MultiChat", new=6, last=4)
@@ -196,12 +196,17 @@ def test_find_rooms(directory):
     assert directory.find_rooms("lock")["rooms"][0]["readable"] is False
     matches = directory.find_rooms("ues")
     assert matches["unnamed"] == 1
-    assert [r["id"] for r in matches["rooms"]] == ["1", "4"]
+    assert [(r["id"], r["name"], r.get("readable", True)) for r in matches["rooms"]] == [
+        ("1", "First", True),
+        ("4", "Guest", True),
+        ("5", "Guest", False),
+        ("6", "Locked", False),
+    ]
 
 
 def test_search(directory):
     page = directory.search_messages("abc def", 1, limit=3)
-    assert page["unreadable"] == 1
+    assert page["unreadable"] == 2
     assert all(r["count"] == 2 and r["last"] == 2 for r in page["rooms"])
     assert page["messages"][0]["me"]
     assert page["messages"][0]["attachment"] == "report.pdf"
