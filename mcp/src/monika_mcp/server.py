@@ -17,6 +17,8 @@ from .store import MonikaStore, StoreError
 
 
 def store_errors(func):
+    """Tell the caller why the store refused; the SDK hides the reason of anything but a ToolError."""
+
     @wraps(func)
     def wrapped(*args, **kwargs):
         try:
@@ -43,7 +45,6 @@ def make_server(store: MonikaStore) -> MCPServer:
     )
 
     @server.tool()
-    @store_errors
     def list_chatrooms() -> list[dict]:
         """List local chatroom databases and whether MoniKa has their DEK."""
         return [asdict(room) for room in store.rooms()]
@@ -73,7 +74,6 @@ def make_server(store: MonikaStore) -> MCPServer:
         return store.search_messages(text, after, room_id, limit, cursor)
 
     @server.tool()
-    @store_errors
     def instance_status() -> dict:
         """Report session, disclosed signed-in account identity, and unlocked rooms."""
         return asdict(store.status())

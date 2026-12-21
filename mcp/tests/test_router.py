@@ -190,7 +190,7 @@ def test_latest_is_a_reserved_instance_name(tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_compact_search(upstream):
+async def test_search_results_stay_on_one_line(upstream):
     table, _ = upstream
     async with Client(router_module.make_router([DESKTOP])) as client:
         for tool in ("find_rooms", "search_messages"):
@@ -201,14 +201,13 @@ async def test_compact_search(upstream):
 
 
 @pytest.mark.anyio
-async def test_slow_call(monkeypatch):
+async def test_calls_use_a_30_second_http_timeout(monkeypatch):
     from mcp.server import MCPServer
 
-    server = MCPServer("slow")
+    server = MCPServer("upstream")
 
     @server.tool()
     async def find_rooms() -> dict:
-        await asyncio.sleep(5.1)
         return {"rooms": []}
 
     def transport(url, http_client):

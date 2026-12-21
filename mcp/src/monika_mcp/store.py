@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
-from collections import defaultdict
+from collections.abc import Callable, Iterator
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
+logger = logging.getLogger(__name__)
+
 CHAT_PREFIX = "chat_data\\"
 IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+ROOM_FILE = re.compile(r"chat_data\\chatLogs_([0-9]+)\.edb")
+CURSOR = re.compile(r"([0-9]{1,19}):([0-9]{1,19}):(-?[0-9]{1,19})")
 
 
 def json_value(value: Any) -> Any:
@@ -39,25 +44,48 @@ class InstanceStatus:
 
 
 class StoreError(Exception):
-    """A caller-safe diagnostic."""
+    """A failure whose message is safe to show to MCP callers."""
 
 
 class InvalidArgument(StoreError, ValueError):
     pass
 
 
-ROOM_FILE = re.compile(r"chat_data\\chatLogs_([0-9]+)\.edb")
 READ_ERRORS = (StoreError, sqlite3.DatabaseError, sqlcipher.DatabaseError, OSError)
 
 
-def json_nodes(value):
+@dataclass
+class Directory:
+    """What the local databases reveal about each room's name, by numeric room ID."""
+
+    titles: dict[str, str | None]
+    types: dict[str, str | None]
+    members: dict[str, set[str]]
+    me: str | None
+    nicknames: dict[str, str] = field(default_factory=dict)
+
+    def aliases(self, room: str) -> list[str]:
+        others = sorted(self.members.get(room, set()) - {self.me})
+        return [self.nicknames[user] for user in others if self.nicknames.get(user)]
+
+    def name(self, room: str) -> str | None:
+        return self.titles.get(room) or ", ".join(self.aliases(room)) or None
+
+
+def room_path(room_id: str) -> str:
+    """Accept a room's bare number as well as its database path."""
+    return f"{CHAT_PREFIX}chatLogs_{room_id}.edb" if re.fullmatch("[0-9]+", room_id) else room_id
+
+
+def json_nodes(value: Any) -> Iterator[Any]:
     yield value
     if isinstance(value, (dict, list)):
         for child in value.values() if isinstance(value, dict) else value:
             yield from json_nodes(child)
 
 
-def attachment_text(raw, body):
+def attachment_text(raw: Any, body: str) -> str:
+    """Up to 120 characters of attachment text that the message body does not already show."""
     if not raw:
         return ""
     try:
@@ -67,14 +95,17 @@ def attachment_text(raw, body):
         return raw[:120] if isinstance(raw, str) and raw not in body else ""
 
 
-def collect_names(db, table, time, names):
-    for (raw,) in db.execute(f'SELECT message FROM "{table}" WHERE type=0 ORDER BY "{time}"'):
+def joined_nicknames(db: Any, table: str, time_col: str) -> dict[str, str]:
+    """Latest nickname per user ID, from the join and leave notices (type 0)."""
+    names = {}
+    for (raw,) in db.execute(f'SELECT message FROM "{table}" WHERE type = 0 ORDER BY "{time_col}"'):
         try:
             for node in json_nodes(json.loads(raw)):
                 if isinstance(node, dict) and "userId" in node and isinstance(node.get("nickName"), str):
                     names[str(node["userId"])] = node["nickName"]
         except (TypeError, ValueError, RecursionError):
-            continue
+            continue  # not every notice is JSON
+    return names
 
 
 class MonikaStore:
@@ -128,8 +159,7 @@ class MonikaStore:
         return InstanceStatus(str(state), bool(available_rooms), available_rooms, account, observed_at)
 
     def _key_and_path(self, room_id: str) -> tuple[str, Path]:
-        if re.fullmatch("[0-9]+", room_id):
-            room_id = f"{CHAT_PREFIX}chatLogs_{room_id}.edb"
+        room_id = room_path(room_id)
         # PureWindowsPath also rejects POSIX tricks consistently on Windows.
         rel = PureWindowsPath(room_id)
         if rel.is_absolute() or ".." in rel.parts or not room_id.lower().startswith(CHAT_PREFIX):
@@ -190,177 +220,171 @@ class MonikaStore:
             ).fetchone()
             return {"has_new": bool(row[0]), "count": int(row[0]), "latest_time": row[1]}
 
-    def _metadata(self):
-        def rows(file, table, fields):
+    def _directory(self) -> Directory:
+        def rows(table: str, required: list[str], optional: list[str], file: str = "chatListInfo") -> list[Any]:
+            # Fail open: which of these KakaoTalk fills varies by version, and the messages stay readable without them.
             try:
-                with closing(self._room_db(CHAT_PREFIX + file + ".edb")) as db:
-                    columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
-                    selected = ", ".join(c for c in fields.split() if c in columns)
-                    if selected:
-                        for row in db.execute(f"SELECT {selected} FROM {table}"):
-                            yield dict(row)
-            except READ_ERRORS:
-                return
+                with closing(self._room_db(f"{CHAT_PREFIX}{file}.edb")) as db:
+                    present = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+                    columns = required + [c if c in present else "NULL" for c in optional]
+                    return db.execute(f"SELECT {', '.join(columns)} FROM {table}").fetchall()
+            except READ_ERRORS as exc:
+                logger.warning("room details from %s are unavailable: %s", table, type(exc).__name__)
+                return []
 
-        links = {
-            str(r["linkId"]): r.get("linkName")
-            for r in rows("openLinkListInfo", "openLinkList", "linkId linkName")
-            if "linkId" in r
-        }
+        links = {str(link): name for link, name in rows("openLinkList", ["linkId", "linkName"], [], "openLinkListInfo")}
         titles = {
-            str(r["chatId"]): r.get("content")
-            for r in rows("chatListInfo", "chatMetas", "chatId type content")
-            if "chatId" in r and r.get("type") == 3
+            str(chat): title for chat, kind, title in rows("chatMetas", ["chatId", "type", "content"], []) if kind == 3
         }
-        info = {}
-        members = defaultdict(set)
-        for r in rows("chatListInfo", "chatMembers", "chatId userId isActive"):
-            if "chatId" in r and "userId" in r and r.get("isActive", 1):
-                members[str(r["chatId"])].add(str(r["userId"]))
+        members: dict[str, set[str]] = {}
+        for chat, user, active in rows("chatMembers", ["chatId", "userId"], ["isActive"]):
+            if active != 0:
+                members.setdefault(str(chat), set()).add(str(user))
+        # The account owner is the one participant every room has in common.
         common = set.intersection(*members.values()) if members else set()
         me = common.pop() if len(common) == 1 else None
-        for r in rows("chatListInfo", "chatRoomList", "chatId type chatRoomTitle linkId directChatMemberId"):
-            if "chatId" not in r:
-                continue
-            rid = str(r["chatId"])
-            title = r.get("chatRoomTitle") or titles.get(rid) or links.get(str(r.get("linkId")))
-            info[rid] = (title, r.get("type"))
-            if r.get("directChatMemberId"):
-                members[rid].add(str(r["directChatMemberId"]))
-        for rid, title in titles.items():
-            info.setdefault(rid, (title, None))
-        return info, members, me
+        types = {}
+        optional = ["type", "chatRoomTitle", "linkId", "directChatMemberId"]
+        for chat, kind, title, link, partner in rows("chatRoomList", ["chatId"], optional):
+            room = str(chat)
+            types[room] = kind
+            titles[room] = title or titles.get(room) or links.get(str(link))
+            if partner:
+                members.setdefault(room, set()).add(str(partner))
+        return Directory(titles, types, members, me)
 
-    def find_rooms(self, query: str = "", after: int = 0):
-        return self._scan(query, after, None, None, 200, "")
+    def _scan(self, directory: Directory, read: Callable[..., dict | None], path: str | None = None):
+        """Run `read` on every chat-log database (or only `path`), collecting nicknames into `directory`.
 
-    def search_messages(self, text: str, after: int, room_id: str | None = None, limit: int = 100, cursor: str = ""):
-        if room_id is not None and not re.fullmatch("[0-9]+", room_id):
-            match = ROOM_FILE.fullmatch(room_id)
-            if not match:
-                raise InvalidArgument("invalid room_id")
-            room_id = match[1]
-        return self._scan("", after, text, room_id, max(1, min(limit, 500)), cursor)
-
-    def _scan(self, query, after, text, room_id, limit, cursor):
-        start = None
-        if cursor:
-            if not re.fullmatch(r"[0-9]{1,19}:[0-9]{1,19}:-?[0-9]{1,19}", cursor):
-                raise InvalidArgument("invalid cursor")
-            ts, rid, seq = cursor.split(":")
-            start = (int(ts), rid, int(seq))
-            if max(start[0], abs(start[2])) >= 2**63:
-                raise InvalidArgument("invalid cursor")
-        info, members, me = self._metadata()
-        names = {}
-        summaries = []
-        messages = []
-        unreadable = 0
+        Returns the rows `read` produced and the IDs of rooms that could not be read.
+        """
+        rows, unreadable = [], []
         for room in self.rooms():
             match = ROOM_FILE.fullmatch(room.id)
-            if not match or (room_id is not None and match[1] != room_id):
+            if not match or path not in (None, room.id):
                 continue
-            rid = match[1]
-            title, kind = info.get(rid, (None, None))
-            summary = {"id": rid, "name": title}
+            if not room.available:
+                unreadable.append(match[1])
+                continue
             try:
-                if not room.available:
-                    raise StoreError("chatroom is locked")
                 with closing(self._room_db(room.id)) as db:
-                    table, time, _ = self._message_layout(db)
-                    cols = {r[1] for r in db.execute(f'PRAGMA table_info("{table}")')}
-                    if members and {"type", "message"} <= cols:
-                        collect_names(db, table, time, names)
-                    if text is None:
-                        count, last = db.execute(
-                            f'SELECT count(*),max("{time}") FROM "{table}" WHERE "{time}">?', (after,)
-                        ).fetchone()
-                        if after and not count:
-                            continue
-                        summary.update(type=kind, last=last)
-                        if after:
-                            summary["new"] = count
-                        if not title and count and "message" in cols:
-                            summary["preview"] = (
-                                db.execute(
-                                    f'SELECT substr(message,1,60) FROM "{table}" WHERE "{time}"=? ORDER BY rowid DESC LIMIT 1',
-                                    (last,),
-                                ).fetchone()[0]
-                                or ""
-                            )
-                    else:
-                        count, last, page = self._matches(db, table, time, cols, rid, text, after, start, limit, me)
-                        if not count:
-                            continue
-                        summary.update(count=count, last=last)
-                        messages.extend(page)
-                        messages.sort(key=lambda item: item[0])
-                        del messages[limit + 1 :]
-            except READ_ERRORS:
-                unreadable += 1
-                if not query or not title or query.casefold() not in title.casefold():
-                    continue
-                summary.update(type=kind, readable=False, last=None)
-            summaries.append(summary)
+                    table, time_col, _ = self._message_layout(db)
+                    columns = {r[1] for r in db.execute(f'PRAGMA table_info("{table}")')}
+                    if directory.members and {"type", "message"} <= columns:
+                        directory.nicknames.update(joined_nicknames(db, table, time_col))
+                    row = read(db, match[1], table, time_col, columns)
+            except READ_ERRORS as exc:
+                logger.warning("a chatroom is unreadable: %s", type(exc).__name__)
+                unreadable.append(match[1])
+                continue
+            if row:
+                rows.append({"id": match[1], "name": None, **row})
+        return rows, unreadable
 
+    def find_rooms(self, query: str = "", after: int = 0) -> dict[str, Any]:
+        directory = self._directory()
+
+        def activity(db, room, table, time_col, columns):
+            count, last = db.execute(
+                f'SELECT COUNT(*), MAX("{time_col}") FROM "{table}" WHERE "{time_col}" > ?', (after,)
+            ).fetchone()
+            if after and not count:
+                return None
+            row = {"type": directory.types.get(room), "last": last}
+            if after:
+                row["new"] = count
+            if count and "message" in columns and not directory.titles.get(room):
+                latest = db.execute(
+                    f'SELECT substr(message, 1, 60) FROM "{table}" WHERE "{time_col}" = ? ORDER BY rowid DESC LIMIT 1',
+                    (last,),
+                ).fetchone()
+                row["preview"] = latest[0] or ""
+            return row
+
+        rows, unreadable = self._scan(directory, activity)
+        wanted = query.casefold()
+        rows += [
+            {"id": room, "name": None, "type": directory.types.get(room), "last": None, "readable": False}
+            for room in unreadable
+            if wanted and wanted in (directory.titles.get(room) or "").casefold()
+        ]
         rooms = []
         unnamed = 0
-        for row in summaries:
-            aliases = [names[u] for u in sorted(members[row["id"]]) if u != me and names.get(u)]
-            if not row["name"] and aliases:
-                row["name"] = ", ".join(aliases)
+        for row in rows:
+            row["name"] = directory.name(row["id"])
+            if row["name"]:
                 row.pop("preview", None)
-            if not row["name"]:
+            else:
                 unnamed += 1
-            if not query or any(query.casefold() in name.casefold() for name in [row["name"] or "", *aliases]):
+            names = [row["name"] or "", *directory.aliases(row["id"])]
+            if any(wanted in name.casefold() for name in names):
                 rooms.append(row)
-        rooms.sort(key=lambda r: r["last"] or 0, reverse=True)
-        result = {"rooms": rooms, "unreadable": unreadable}
-        if text is None:
-            result.update(rooms=rooms[:limit], truncated=len(rooms) > limit)
-            if query:
-                result["unnamed"] = unnamed
-        else:
-            more = len(messages) > limit
-            result.update(
-                messages=[m for _, m in messages[:limit]],
-                truncated=more,
-                cursor=":".join(map(str, messages[limit - 1][0])) if more else "",
-            )
+        rooms.sort(key=lambda row: row["last"] or 0, reverse=True)
+        result = {"rooms": rooms[:200], "unreadable": len(unreadable), "truncated": len(rooms) > 200}
+        if query:
+            result["unnamed"] = unnamed
         return result
 
-    @staticmethod
-    def _matches(db, table, time, cols, rid, text, after, start, limit, me):
-        author = next((c for c in ("authorId", "author_id") if c in cols), "NULL")
-        kind = "type" if "type" in cols else "1"
-        attachment = next((c for c in ("attachment", "attachement") if c in cols), "NULL")
-        where = f'"{time}">? AND {kind}<16384'
-        params = [after]
-        for word in text.split():
-            where += f" AND (instr(message,?) OR ({kind} IN (71,72,100) AND instr({attachment},?)))"
-            params.extend([word, word])
-        source = f'FROM "{table}" WHERE {where}'
-        count, last = db.execute(f'SELECT count(*),max("{time}") {source}', params).fetchone()
-        page = []
-        if count:
-            # Apply the cursor only to the page, using the same tuple order as the global merge.
+    def search_messages(
+        self, text: str, after: int, room_id: str | None = None, limit: int = 100, cursor: str = ""
+    ) -> dict[str, Any]:
+        path = None if room_id is None else room_path(room_id)
+        if path is not None and not ROOM_FILE.fullmatch(path):
+            raise InvalidArgument("invalid room_id")
+        start = None
+        if cursor:
+            match = CURSOR.fullmatch(cursor)
+            if not match or max(int(match[1]), abs(int(match[3]))) >= 2**63:
+                raise InvalidArgument("invalid cursor")
+            start = (int(match[1]), match[2], int(match[3]))
+        limit = max(1, min(limit, 500))
+        words = text.split()
+        directory = self._directory()
+        found: list[tuple[tuple[int, str, int], dict[str, Any]]] = []
+
+        def matches(db, room, table, time_col, columns):
+            author = next((c for c in ("authorId", "author_id") if c in columns), "NULL")
+            kind = "type" if "type" in columns else "1"
+            attachment = next((c for c in ("attachment", "attachement") if c in columns), "NULL")
+            # Deleted messages have type 16384 and up; types 71, 72 and 100 keep their text in the attachment.
+            where = f'"{time_col}" > ? AND {kind} < 16384'
+            where += f" AND (instr(message, ?) OR ({kind} IN (71, 72, 100) AND instr({attachment}, ?)))" * len(words)
+            params = [after, *(word for word in words for _ in range(2))]
+            source = f'FROM "{table}" WHERE {where}'
+            count, last = db.execute(f'SELECT COUNT(*), MAX("{time_col}") {source}', params).fetchone()
+            if not count:
+                return None
+            # The cursor narrows the page only, so room totals stay complete on every page.
             if start:
-                source += f' AND ("{time}",?,rowid) > (?,?,?)'
-                params.extend([rid, *start])
-            sql = f'SELECT "{time}",rowid,{author},{kind},message,{attachment} {source} ORDER BY "{time}",rowid LIMIT ?'
-            for ts, seq, user, typ, body, raw in db.execute(sql, [*params, limit + 1]):
-                body = body or ""
-                item = {
-                    "time": ts,
-                    "room_id": rid,
-                    "author_id": str(user) if user is not None else None,
-                    "type": typ,
-                    "message": body,
-                }
-                if me is not None and str(user) == me:
+                source += f' AND ("{time_col}", ?, rowid) > (?, ?, ?)'
+                params += [room, *start]
+            page = db.execute(
+                f'SELECT "{time_col}", rowid, {author}, {kind}, message, {attachment} {source} '
+                f'ORDER BY "{time_col}", rowid LIMIT ?',
+                [*params, limit + 1],
+            )
+            for sent, seq, user, message_type, body, raw in page.fetchall():
+                user = None if user is None else str(user)
+                item = {"time": sent, "room_id": room, "author_id": user, "type": message_type, "message": body or ""}
+                if user is not None and user == directory.me:
                     item["me"] = True
-                extra = attachment_text(raw, body)
+                extra = attachment_text(raw, body or "")
                 if extra:
                     item["attachment"] = extra
-                page.append(((ts, rid, seq), item))
-        return count, last, page
+                found.append(((sent, room, seq), item))
+            found.sort(key=lambda entry: entry[0])
+            del found[limit + 1 :]
+            return {"count": count, "last": last}
+
+        rooms, unreadable = self._scan(directory, matches, path)
+        for row in rooms:
+            row["name"] = directory.name(row["id"])
+        rooms.sort(key=lambda row: row["last"], reverse=True)
+        truncated = len(found) > limit
+        return {
+            "rooms": rooms,
+            "unreadable": len(unreadable),
+            "messages": [item for _, item in found[:limit]],
+            "truncated": truncated,
+            "cursor": ":".join(map(str, found[limit - 1][0])) if truncated else "",
+        }
