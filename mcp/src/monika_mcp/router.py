@@ -45,12 +45,14 @@ auth_routes.build_metadata = _build_metadata_with_public_clients
 
 
 PROBE_TIMEOUT = 5
-ROUTABLE = frozenset({"list_chatrooms", "read_chatroom", "check_new_messages", "instance_status"})
+ROUTABLE = frozenset(
+    {"find_rooms", "search_messages", "list_chatrooms", "read_chatroom", "check_new_messages", "instance_status"}
+)
 
 
 async def call(instance: Instance, tool: str, arguments: dict) -> object:
     headers = {"Authorization": f"Bearer {instance.token}"}
-    async with httpx2.AsyncClient(headers=headers, follow_redirects=True) as http:
+    async with httpx2.AsyncClient(headers=headers, follow_redirects=True, timeout=30) as http:
         transport = streamable_http_client(instance.url, http_client=http)
         async with Client(transport) as client:
             result = await client.call_tool(tool, arguments)
@@ -242,9 +244,18 @@ def make_router(instances: list[Instance]) -> MCPServer:
         instance whose chat data changed most recently. With "latest" the reply is
         {"instance": name, "latest_change": unix_seconds, "result": tool_result}; pass that name
         on follow-up calls to stay on the same instance.
+
+        Pass named arguments. Times are Unix seconds, IDs are strings.
+        instance_status(), list_chatrooms(), read_chatroom(room_id, after=0, limit=100),
+        check_new_messages(room_id, after), find_rooms(query="", after=0),
+        search_messages(text, after, room_id=None, limit=100, cursor="").
+        For updates use find_rooms(after=...) then search_messages("", after).
+        Read one room with search_messages("", after, room_id). For topics try several
+        search_messages(word, after) calls over at least one or two weeks. Unknown tool
+        from a PC means its server is outdated.
         """
         if tool not in ROUTABLE:
-            raise ToolError(f"tool {tool!r} is not routable")
+            raise ToolError(f"tool {tool!r} is not routable. Allowed: {', '.join(sorted(ROUTABLE))}")
         chosen = None
         if instance == LATEST:
             chosen = pick_latest(list(await asyncio.gather(*(probe(item) for item in instances))))
@@ -256,9 +267,11 @@ def make_router(instances: list[Instance]) -> MCPServer:
             result = await call(target, tool, arguments)
         except Exception as exc:
             raise ToolError(f"{target.name}: {describe(exc)}") from exc
-        if chosen is None:
-            return result
-        return {"instance": target.name, "latest_change": chosen["latest_change"], "result": result}
+        if chosen is not None:
+            result = {"instance": target.name, "latest_change": chosen["latest_change"], "result": result}
+        if tool in {"find_rooms", "search_messages"}:
+            return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        return result
 
     return router
 

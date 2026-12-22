@@ -5,6 +5,14 @@ This directory provides two authenticated Streamable HTTP MCP services:
 - `monika-mcp`: lists chatroom databases, reports session/account and DEK availability, reads bounded decrypted message rows, and checks for messages after a Unix timestamp.
 - `monika-mcp-router`: concurrently probes several instances and routes an allow-listed read tool to a named instance, or with `instance="latest"` to the reachable unlocked instance whose chat data changed most recently. KakaoTalk keeps only one PC signed in, so that is the instance still receiving messages; the reply names the instance it used.
 
+Both services support the following read tools (use `route` on the router). Times are Unix seconds and room IDs are strings.
+
+- `find_rooms(query="", after=0)` matches room names and participant nicknames. A nonzero cutoff selects active rooms and adds message counts. Returns up to 200 rooms, newest first, with an unnamed count for queries.
+- `search_messages(text, after, room_id=None, limit=100, cursor="")` matches every whitespace-separated word literally, including notification template text. Empty text reads all messages after the cutoff. Repeat with the returned cursor for the next page (up to 500 messages). Room totals cover all matches.
+- `list_chatrooms()`, `check_new_messages(room_id, after)`, and `read_chatroom(room_id, after=0, limit=100)` provide the database listing, activity check, and raw rows.
+
+`search_messages` returns message bodies and attachment excerpts, and `find_rooms` returns 60-character message previews for unnamed rooms. Both leave out deleted messages and report the number of unreadable rooms.
+
 Raw DEKs never appear in MCP responses. Both services require the `monika:read` bearer-token scope. They bind to loopback by default; use a TLS reverse proxy for remote access. Plain HTTP instance URLs are rejected except on loopback.
 
 `instance_status` discloses the 40-hex Kakao profile-directory identifier as `profile_id` and the distinct 32-hex `hashed_talk_user_id` when the process scan confirms a signed-in session. Cached identity survives logout, so `account` is deliberately `null` for signed-out, interstitial, candidate, and unknown states. The response includes `observed_at` so callers can judge freshness.
